@@ -23,6 +23,8 @@ import {
   getJobById,
   getJobRecord,
   claimJobLease,
+  failExhaustedJob,
+  recordJobStage,
   renewJobLease,
   releaseJobFailure,
   LeaseFencingError,
@@ -670,7 +672,7 @@ describe('Phase 10: Redis Queue, Background Workers, Retries, and Idempotency', 
   });
 
   describe('8. Security: Cross-Tenant Payload Tampering Safeguard', () => {
-    it('aborts and marks job failed if worker receives spoofed organizationId', async () => {
+    it('rejects a spoofed envelope without changing the durable job or lease', async () => {
       // Create job for Org A
       const { job } = await createJob({
         organizationId: orgAId,
@@ -698,8 +700,8 @@ describe('Phase 10: Redis Queue, Background Workers, Retries, and Idempotency', 
         'SELECT status, error_summary FROM jobs WHERE id = $1',
         [job.id]
       );
-      expect(jobDb.rows[0]?.status).toBe('failed');
-      expect(jobDb.rows[0]?.error_summary).toContain('Cross-tenant violation');
+      expect(jobDb.rows[0]?.status).toBe('queued');
+      expect(jobDb.rows[0]?.error_summary).toBeNull();
     });
   });
 
@@ -801,6 +803,48 @@ describe('Phase 10: Redis Queue, Background Workers, Retries, and Idempotency', 
       expect(jobAfter?.status).toBe('ready');
       expect(jobAfter?.locked_by).toBeNull();
       expect(jobAfter?.locked_until).toBeNull();
+    });
+
+    it('marks a verified version failed when its stored extraction data cannot be processed', async () => {
+      const doc = (await query<{ id: string }>(
+        "INSERT INTO documents(organization_id,name,source_type) VALUES ($1,'Audit invalid extraction','text') RETURNING id",
+        [orgAId],
+      )).rows[0]!;
+      const version = (await query<{ id: string }>(
+        "INSERT INTO document_versions(document_id,version_number,content_hash,status) VALUES ($1,1,'audit-invalid','queued') RETURNING id",
+        [doc.id],
+      )).rows[0]!;
+      const { job } = await createJob({
+        organizationId: orgAId, type: 'document_ingestion', idempotencyKey: 'audit-invalid-extraction',
+        payload: { documentId: doc.id, versionId: version.id },
+      });
+      await expect(processIngestionJobDirectly({
+        jobId: job.id, organizationId: orgAId, documentId: doc.id, versionId: version.id, type: 'document_ingestion',
+      })).rejects.toThrow();
+      expect(await getJobRecord(job.id)).toMatchObject({ status: 'failed', attempts: 1 });
+      expect((await query('SELECT status FROM document_versions WHERE id = $1', [version.id])).rows).toEqual([{ status: 'failed' }]);
+    });
+
+    it('refuses terminal recovery and stage writes from a stale ownership snapshot', async () => {
+      const { job } = await createJob({
+        organizationId: orgAId, type: 'repo_import', idempotencyKey: 'stale-recovery-observation',
+        payload: { documentId: orgAId, versionId: orgAId },
+      });
+      const old = await claimJobLease({ jobId: job.id, workerId: 'old-claim' });
+      await query("UPDATE jobs SET locked_until = now() - interval '1 second' WHERE id = $1", [job.id]);
+      const current = await claimJobLease({ jobId: job.id, workerId: 'current-claim' });
+      expect(current.success).toBe(true);
+      await expect(recordJobStage(job.id, 'embedding', {
+        jobId: job.id, workerId: 'old-claim', fencingToken: old.fencingToken!,
+      })).rejects.toThrow(LeaseFencingError);
+      expect(await failExhaustedJob(old.job!, orgAId, 'old observation')).toBe(false);
+      await recordJobStage(job.id, 'persisting', {
+        jobId: job.id, workerId: 'current-claim', fencingToken: current.fencingToken!,
+      });
+      expect(await getJobRecord(job.id)).toMatchObject({
+        status: 'processing', attempts: 2, locked_by: 'current-claim',
+        fencing_token: current.fencingToken, payload: { stage: 'persisting' },
+      });
     });
 
     it('stale processing job with exhausted attempts transitions to failed without overwriting ready document version (OBS-10-01)', async () => {

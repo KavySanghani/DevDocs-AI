@@ -1,3 +1,4 @@
+import { event } from '../../config/telemetry.js';
 import { query } from '@devdocs/db';
 import type { RetrievedChunk } from '@devdocs/shared';
 import { getEnv } from '../../config/env.js';
@@ -89,13 +90,12 @@ export async function searchSimilarChunks(
     }
     if (err instanceof EmbeddingProviderError) {
       throw new RetrievalError(
-        `Failed to generate query embedding: ${err.message}`,
+        'Failed to generate query embedding',
         err.code,
         err.statusCode
       );
     }
-    const message = err instanceof Error ? err.message : 'Unknown embedding failure';
-    throw new RetrievalError(`Failed to generate query embedding: ${message}`, 'EMBEDDING_FAILED', 502);
+    throw new RetrievalError('Failed to generate query embedding', 'EMBEDDING_FAILED', 502);
   }
 
   const embeddingDurationMs = Math.max(0, Date.now() - startEmbedding);
@@ -171,8 +171,7 @@ export async function searchSimilarChunks(
     const result = await query<RawChunkRow>(sql, sqlParams);
     rows = result.rows;
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Database query failure';
-    throw new RetrievalError(`Vector search failed in database: ${message}`, 'DATABASE_ERROR', 500);
+    throw new RetrievalError('Vector search failed in database', 'DATABASE_ERROR', 500);
   }
 
   const retrievalDurationMs = Math.max(0, Date.now() - startRetrieval);
@@ -209,6 +208,8 @@ export async function searchSimilarChunks(
     };
   });
 
+  event('retrieval.vector', { organizationId, model: provider.model, topK,
+    candidateCount: chunks.length, embeddingMs: embeddingDurationMs, vectorMs: retrievalDurationMs });
   return {
     query: normalizedQuery,
     chunks,
@@ -217,6 +218,7 @@ export async function searchSimilarChunks(
     latency: {
       embeddingMs: embeddingDurationMs,
       retrievalMs: retrievalDurationMs,
+      vectorMs: retrievalDurationMs,
       totalMs: embeddingDurationMs + retrievalDurationMs,
     },
   };

@@ -44,12 +44,6 @@ export interface GitHubClientOptions {
   customFetch?: typeof fetch | undefined;
 }
 
-const ALLOWED_GITHUB_HOSTS = new Set([
-  'api.github.com',
-  'github.com',
-  'raw.githubusercontent.com',
-]);
-
 export class GitHubClient {
   private readonly token: string | undefined;
   private readonly timeoutMs: number;
@@ -69,9 +63,9 @@ export class GitHubClient {
    */
   private async safeGet<T>(endpointUrl: string): Promise<T> {
     const parsed = new URL(endpointUrl);
-    if (!ALLOWED_GITHUB_HOSTS.has(parsed.hostname.toLowerCase())) {
+    if (parsed.origin !== 'https://api.github.com' || parsed.username || parsed.password) {
       throw new GitHubClientError(
-        `Disallowed request target host "${parsed.hostname}". Requests must target official GitHub APIs.`,
+        'Requests must target the official GitHub HTTPS API.',
         'DISALLOWED_TARGET',
         400,
         false
@@ -99,6 +93,7 @@ export class GitHubClient {
         redirect: 'error', // Prevent redirection to untrusted third-party hosts
       });
     } catch (err) {
+      clearTimeout(timeout);
       if ((err as { name?: string })?.name === 'AbortError') {
         throw new GitHubClientError(
           `GitHub API request timed out after ${this.timeoutMs}ms.`,
@@ -107,54 +102,63 @@ export class GitHubClient {
           true
         );
       }
-      const msg = err instanceof Error ? err.message : String(err);
-      throw new GitHubClientError(`GitHub network failure: ${msg}`, 'NETWORK_ERROR', 502, true);
+      throw new GitHubClientError('GitHub network failure', 'NETWORK_ERROR', 502, true);
+    }
+
+    try {
+      // Rate limiting detection
+      const remaining = res.headers.get('x-ratelimit-remaining');
+      const resetTime = res.headers.get('x-ratelimit-reset');
+      const resetEpoch = resetTime ? parseInt(resetTime, 10) : undefined;
+
+      if (res.status === 429 || (res.status === 403 && remaining === '0')) {
+        const resetMsg = resetEpoch ? ` (resets at epoch ${resetEpoch})` : '';
+        throw new GitHubRateLimitError(
+          `GitHub API rate limit exceeded${resetMsg}. Requests will be retried with backoff.`,
+          resetEpoch
+        );
+      }
+
+      if (res.status === 404) {
+        throw new GitHubClientError(
+          'GitHub repository or resource not found or is private.',
+          'RESOURCE_NOT_FOUND',
+          404,
+          false
+        );
+      }
+
+      if (res.status === 401 || res.status === 403) {
+        throw new GitHubClientError(
+          'GitHub API access denied or forbidden.',
+          'ACCESS_DENIED',
+          res.status,
+          false
+        );
+      }
+
+      if (!res.ok) {
+        const is5xx = res.status >= 500 && res.status < 600;
+        throw new GitHubClientError(
+          `GitHub API error: HTTP ${res.status}`,
+          'API_ERROR',
+          res.status,
+          is5xx
+        );
+      }
+
+      try {
+        return (await res.json()) as T;
+      } catch (error) {
+        if (controller.signal.aborted) {
+          throw new GitHubClientError('GitHub response timed out', 'REQUEST_TIMEOUT', 504, true);
+        }
+        throw new GitHubClientError('GitHub returned an unreadable response', 'MALFORMED_RESPONSE', 502, true);
+      }
     } finally {
       clearTimeout(timeout);
+      if (!res.bodyUsed) void res.body?.cancel().catch(() => {});
     }
-
-    // Rate limiting detection
-    const remaining = res.headers.get('x-ratelimit-remaining');
-    const resetTime = res.headers.get('x-ratelimit-reset');
-    const resetEpoch = resetTime ? parseInt(resetTime, 10) : undefined;
-
-    if (res.status === 429 || (res.status === 403 && remaining === '0')) {
-      const resetMsg = resetEpoch ? ` (resets at epoch ${resetEpoch})` : '';
-      throw new GitHubRateLimitError(
-        `GitHub API rate limit exceeded${resetMsg}. Requests will be retried with backoff.`,
-        resetEpoch
-      );
-    }
-
-    if (res.status === 404) {
-      throw new GitHubClientError(
-        'GitHub repository or resource not found or is private.',
-        'RESOURCE_NOT_FOUND',
-        404,
-        false
-      );
-    }
-
-    if (res.status === 401 || res.status === 403) {
-      throw new GitHubClientError(
-        'GitHub API access denied or forbidden.',
-        'ACCESS_DENIED',
-        res.status,
-        false
-      );
-    }
-
-    if (!res.ok) {
-      const is5xx = res.status >= 500 && res.status < 600;
-      throw new GitHubClientError(
-        `GitHub API error: HTTP ${res.status}`,
-        'API_ERROR',
-        res.status,
-        is5xx
-      );
-    }
-
-    return (await res.json()) as T;
   }
 
   /**

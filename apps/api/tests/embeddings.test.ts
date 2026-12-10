@@ -204,7 +204,8 @@ describe('Phase 5: Embedding Providers & Adapter Boundary Unit Tests', () => {
         expect(err).toBeInstanceOf(EmbeddingProviderError);
         const error = err as EmbeddingProviderError;
         expect(error.message).not.toContain(dummyApiKey);
-        expect(error.message).toContain('[REDACTED_API_KEY]');
+        expect(error.statusCode).toBe(401);
+        expect(error.message).toBe('OpenAI embeddings API error (401)');
       }
     });
 
@@ -241,7 +242,7 @@ describe('Phase 5: Embedding Providers & Adapter Boundary Unit Tests', () => {
   });
 
   describe('4. Opt-in Live OpenAI Smoke Test', () => {
-    it.skipIf(!process.env.OPENAI_API_KEY)(
+    it.skipIf(process.env.RUN_LIVE_OPENAI_TEST !== '1' || !process.env.OPENAI_API_KEY)(
       'calls live OpenAI API when OPENAI_API_KEY is explicitly supplied in environment',
       async () => {
         const apiKey = process.env.OPENAI_API_KEY!;

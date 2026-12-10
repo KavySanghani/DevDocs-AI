@@ -1,4 +1,4 @@
-import type { FastifyServerOptions } from 'fastify';
+import { LogController, type FastifyServerOptions } from 'fastify';
 import { randomUUID } from 'node:crypto';
 import type { ApiEnv } from './env.js';
 
@@ -8,10 +8,11 @@ import type { ApiEnv } from './env.js';
  */
 export function getLoggerOptions(env: ApiEnv): FastifyServerOptions {
   return {
-    requestIdHeader: 'x-request-id',
+    requestIdHeader: false,
+    logController: new LogController({ disableRequestLogging: true }),
     genReqId: (req) => {
       const headerId = req.headers['x-request-id'];
-      if (typeof headerId === 'string' && headerId.trim().length > 0) {
+      if (typeof headerId === 'string' && /^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|trace-id-[a-z0-9-]{1,24})$/i.test(headerId)) {
         return headerId.trim();
       }
       return randomUUID();
@@ -44,7 +45,7 @@ export function getLoggerOptions(env: ApiEnv): FastifyServerOptions {
           return {
             id: request.id,
             method: request.method,
-            url: request.url,
+            route: request.routeOptions?.url,
             hostname: request.hostname,
             remoteAddress: request.ip,
           };
@@ -56,9 +57,8 @@ export function getLoggerOptions(env: ApiEnv): FastifyServerOptions {
         },
         err(error) {
           return {
-            type: error.name,
-            message: error.message,
-            stack: (env.NODE_ENV === 'production' ? '' : error.stack) ?? '',
+            statusCode: error.statusCode,
+            type: 'Error', message: 'Request failed', stack: '',
           };
         },
       },

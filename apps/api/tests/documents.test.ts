@@ -200,6 +200,24 @@ describe('Document Upload, Validation, Parsing, and Lifecycle API', () => {
     await closePool();
   });
 
+  it('commits one durable job for concurrent uploads of identical new content', async () => {
+    const upload = createMultipartPayload({ organizationId: orgAId }, {
+      fieldName: 'file', filename: 'concurrent-upload-audit.txt',
+      contentType: 'text/plain', content: 'Concurrent upload audit fixture for durable ingestion.',
+    });
+    const responses = await Promise.all(Array.from({ length: 2 }, () => app.inject({
+      method: 'POST', url: '/api/documents?async=true',
+      headers: { ...upload.headers, authorization: `Bearer ${memberAToken}` }, payload: upload.body,
+    })));
+    expect(responses.map((response) => response.statusCode).sort()).toEqual([202, 409]);
+    const accepted = responses.find((response) => response.statusCode === 202)!.json();
+    expect((await query("SELECT 1 FROM jobs WHERE id = $1 AND payload->>'versionId' = $2", [
+      accepted.jobId, accepted.versionId,
+    ])).rows).toHaveLength(1);
+    await query('DELETE FROM documents WHERE id = $1 AND organization_id = $2', [accepted.documentId, orgAId]);
+    await query('DELETE FROM jobs WHERE id = $1 AND organization_id = $2', [accepted.jobId, orgAId]);
+  });
+
   describe('1. Supported Document Uploads & Parsing', () => {
     it('successfully uploads and parses a plain-text (.txt) document', async () => {
       const textContent = 'DevDocs AI Architecture Specifications.\nLine 2: Postgres pgvector.';

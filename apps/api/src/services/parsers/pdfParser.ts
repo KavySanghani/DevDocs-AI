@@ -16,9 +16,8 @@ export async function parsePdf(buffer: Buffer): Promise<ParseResult> {
   try {
     const uint8Array = new Uint8Array(buffer);
     extracted = await extractText(uint8Array, { mergePages: false });
-  } catch (err) {
-    const message = err instanceof Error ? err.message : 'Unknown parsing error';
-    throw new ParseError(`Malformed or corrupted PDF file could not be parsed: ${message}`, 'MALFORMED_PDF', 422);
+  } catch {
+    throw new ParseError('Malformed or corrupted PDF file could not be parsed.', 'MALFORMED_PDF', 422);
   }
 
   const { totalPages, text } = extracted;

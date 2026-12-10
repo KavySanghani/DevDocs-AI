@@ -1,5 +1,5 @@
-import { query } from '@devdocs/db';
-import { getRecoverableJobs, updateJobStatus } from '../jobs/jobService.js';
+import { event } from '../../config/telemetry.js';
+import { failExhaustedJob, getRecoverableJobs } from '../jobs/jobService.js';
 import { enqueueIngestionJob, type IngestionJobData } from './ingestionQueue.js';
 import { processIngestionJobDirectly } from './ingestionWorker.js';
 import type { EmbeddingProvider } from '../ingestion/types.js';
@@ -49,50 +49,17 @@ export async function recoverStuckQueuedJobs(options?: {
       continue;
     }
 
-    // Check if a stale processing job has already exhausted its attempts
-    if (job.status === 'processing' && job.attempts >= job.max_attempts) {
+    if (job.attempts >= job.max_attempts) {
       try {
-        const errorSummary = `Job processing lease expired after ${job.attempts} attempts; marking terminal failure.`;
-        await updateJobStatus(job.id, {
-          status: 'failed',
-          stage: 'failed',
-          errorSummary,
-        });
-
-        await query(
-          `UPDATE document_versions
-           SET status = 'failed',
-               error_message = $1,
-               updated_at = now()
-           WHERE id = $2 AND status != 'ready'`,
-          [errorSummary, versionId]
-        );
-
-        exhausted++;
+        const summary = `Job processing lease expired after ${job.attempts} attempts; marking terminal failure.`;
+        if (await failExhaustedJob(job, versionId, summary)) exhausted++;
       } catch {
         errors++;
       }
       continue;
     }
 
-    // If job was stranded in processing but has remaining attempts, reset it to queued
-    if (job.status === 'processing') {
-      try {
-        await query(
-          `UPDATE jobs
-           SET status = 'queued',
-               locked_by = NULL,
-               locked_until = NULL,
-               updated_at = now()
-           WHERE id = $1 AND status = 'processing'`,
-          [job.id]
-        );
-      } catch {
-        errors++;
-        continue;
-      }
-    }
-
+    // The worker claims expired leases atomically. Recovery leaves ownership untouched.
     const jobData: IngestionJobData = {
       jobId: job.id,
       organizationId: job.organization_id,
@@ -110,7 +77,7 @@ export async function recoverStuckQueuedJobs(options?: {
         );
         recovered++;
       } else {
-        const enqueued = await enqueueIngestionJob(jobData);
+        const enqueued = await enqueueIngestionJob(jobData, { recover: true });
         if (enqueued) {
           recovered++;
         }
@@ -159,12 +126,10 @@ export function startPeriodicRecovery(options?: {
       });
 
       if (res.recovered > 0 || res.exhausted > 0) {
-        console.log(
-          `[Periodic Recovery]: Processed ${res.scanned} stuck jobs (recovered: ${res.recovered}, exhausted: ${res.exhausted}).`
-        );
+        event('ingestion.recovery', { ...res, outcome: 'success' });
       }
-    } catch (err) {
-      console.warn(`[Periodic Recovery Warning]: ${err instanceof Error ? err.message : String(err)}`);
+    } catch {
+      event('ingestion.recovery', { code: 'RECOVERY_FAILED', outcome: 'failure' }, 'warn');
     } finally {
       isPeriodicScanning = false;
     }

@@ -1,3 +1,4 @@
+import { event } from '../../config/telemetry.js';
 import { query } from '@devdocs/db';
 import type { RetrievedChunk } from '@devdocs/shared';
 import { getEnv } from '../../config/env.js';
@@ -118,7 +119,7 @@ export async function searchLexicalChunks(
         AND c.search_vector @@ query_ts
         ${docFilterClause}
         ${metadataFilterClause}
-      ORDER BY lexical_score DESC, c.chunk_index ASC, c.id ASC
+      ORDER BY lexical_score DESC, c.chunk_index ASC, d.name COLLATE "C" ASC, c.id ASC
       LIMIT $${limitParamIdx}
     `;
 
@@ -144,8 +145,7 @@ export async function searchLexicalChunks(
       }
     }
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Database query failure';
-    throw new RetrievalError(`Lexical search failed in database: ${message}`, 'DATABASE_ERROR', 500);
+    throw new RetrievalError('Lexical search failed in database', 'DATABASE_ERROR', 500);
   }
 
   const retrievalDurationMs = Math.max(0, Date.now() - startRetrieval);
@@ -181,6 +181,7 @@ export async function searchLexicalChunks(
     };
   });
 
+  event('retrieval.lexical', { organizationId, candidateCount: chunks.length, lexicalMs: retrievalDurationMs });
   return {
     query: normalizedQuery,
     chunks,

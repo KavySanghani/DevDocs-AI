@@ -3,6 +3,7 @@ import cors from '@fastify/cors';
 import rateLimit from '@fastify/rate-limit';
 import multipart from '@fastify/multipart';
 import { type ApiEnv, getEnv, setEnv } from './config/env.js';
+import { operationContext } from './config/telemetry.js';
 import { getLoggerOptions } from './config/logger.js';
 import { registerErrorHandler } from './plugins/errorHandler.js';
 import { healthRoutes } from './routes/health.js';
@@ -13,6 +14,7 @@ import { searchRoutes } from './routes/search.js';
 import { chatRoutes } from './routes/chat.js';
 import { jobRoutes } from './routes/jobs.js';
 import { githubRoutes } from './routes/github.js';
+import { feedbackRoutes } from './routes/feedback.js';
 
 export interface BuildAppOptions {
   env?: ApiEnv;
@@ -29,7 +31,20 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   const env = options.env ?? getEnv();
   const serverOptions = getLoggerOptions(env);
 
-  const app = fastify(serverOptions);
+  const app = fastify({ ...serverOptions, trustProxy: env.TRUST_PROXY_HOPS === 1 ? (_address, hop) => hop === 0 : false });
+
+  app.addHook('onRequest', (request, reply, done) => {
+    reply.header('x-request-id', request.id);
+    operationContext.run({ requestId: request.id, logger: request.log }, done);
+  });
+  app.addHook('onResponse', async (request, reply) => {
+    request.log.info({
+      operation: 'http.request', route: request.routeOptions.url, method: request.method,
+      userId: request.user?.userId, organizationId: request.orgMember?.organizationId,
+      statusCode: reply.statusCode, durationMs: reply.elapsedTime,
+      outcome: reply.statusCode < 400 ? 'success' : 'failure',
+    });
+  });
 
   // Register Rate Limiting
   if (env.NODE_ENV === 'test') {
@@ -66,10 +81,12 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         return;
       }
 
-      cb(new Error(`Origin ${origin} not allowed by CORS policy`), false);
+      const error = Object.assign(new Error('Origin not allowed'), { statusCode: 403 });
+      cb(error, false);
     },
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     credentials: true,
+    exposedHeaders: ['x-request-id'],
   });
 
   // Register Multipart File Uploads (Phase 4)
@@ -91,6 +108,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   await app.register(documentRoutes, { prefix: '/api/documents' });
   await app.register(searchRoutes, { prefix: '/api' });
   await app.register(chatRoutes, { prefix: '/api/chat' });
+  await app.register(feedbackRoutes, { prefix: '/api/messages' });
   await app.register(jobRoutes, { prefix: '/api/jobs' });
   await app.register(githubRoutes, { prefix: '/api/github' });
 

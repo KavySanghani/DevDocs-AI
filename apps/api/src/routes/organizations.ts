@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { query } from '@devdocs/db';
 import {
   AddMemberRequestSchema,
+  AnalyticsQuerySchema,
   CreateOrganizationRequestSchema,
   UpdateMemberRoleRequestSchema,
   VectorSearchRequestSchema,
@@ -20,6 +21,7 @@ import {
   removeOrganizationMember,
   updateMemberRole,
 } from '../services/organizationService.js';
+import { organizationAnalytics } from '../services/analytics/organizationAnalytics.js';
 import { uploadAndProcessDocument } from '../services/documentService.js';
 import { searchSimilarChunks, searchHybridChunks, RetrievalError } from '../services/retrieval/index.js';
 import { queryRAG, LLMError } from '../services/generation/index.js';
@@ -46,6 +48,19 @@ const CreateDocRequestSchema = z.object({
 export async function organizationRoutes(app: FastifyInstance): Promise<void> {
   // All organization routes require basic authentication
   app.addHook('preHandler', authenticate);
+
+  app.get<{ Params: OrgParams }>('/:orgId/analytics', {
+    preHandler: [requireOrgRole('admin')],
+  }, async (request, reply) => {
+    const parsed = AnalyticsQuerySchema.safeParse(request.query);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: {
+        code: 'VALIDATION_ERROR', message: 'Select an analytics window between 1 and 90 days.',
+        statusCode: 400, requestId: request.id,
+      } });
+    }
+    return reply.send(await organizationAnalytics(request.orgMember!.organizationId, parsed.data.days));
+  });
 
   // POST / - Create a new organization workspace
   app.post('/', async (request: FastifyRequest, reply: FastifyReply) => {

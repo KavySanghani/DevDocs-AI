@@ -1,3 +1,4 @@
+import { publicFailureSummary } from '../config/telemetry.js';
 import crypto from 'node:crypto';
 import { query, withTransaction } from '@devdocs/db';
 import {
@@ -16,7 +17,7 @@ import { validateDocumentFile } from './documentValidation.js';
 import { getOrganizationMember } from './organizationService.js';
 import { ingestDocumentVersion } from './ingestion/index.js';
 import { IngestionError, type EmbeddingProvider } from './ingestion/types.js';
-import { createJob, updateJobStatus } from './jobs/jobService.js';
+import { createJob } from './jobs/jobService.js';
 import { enqueueIngestionJob } from './queue/ingestionQueue.js';
 
 export class DocError extends Error {
@@ -112,6 +113,63 @@ export async function uploadAndProcessDocument(
 
   const documentName = customName?.trim() || validated.filename;
 
+  async function parseUpload(): Promise<{
+    finalStatus: DocumentStatus; errorMessage: string | null; sourceDetailsPayload: Record<string, unknown>;
+  }> {
+    let finalStatus: DocumentStatus;
+    let errorMessage: string | null = null;
+    let sourceDetailsPayload: Record<string, unknown> = {
+      originalFilename: validated.filename,
+      mimeType: validated.mimeType,
+      fileSizeBytes: validated.sizeBytes,
+    };
+
+    try {
+      const parseResult = await parseDocument(validated.buffer, validated.sourceType);
+
+      sourceDetailsPayload = {
+        ...sourceDetailsPayload,
+        rawText: parseResult.rawText,
+        characterCount: parseResult.characterCount,
+        wordCount: parseResult.wordCount,
+        pageCount: parseResult.pageCount ?? null,
+        pages: parseResult.pages ?? [],
+        sections: parseResult.sections ?? [],
+        metadata: parseResult.metadata ?? {},
+      };
+      finalStatus = 'processing';
+    } catch (err) {
+      finalStatus = 'failed';
+      errorMessage = err instanceof ParseError ? err.message
+        : 'Document extraction failed. Check that the source is readable and valid.';
+    }
+
+    return { finalStatus, errorMessage, sourceDetailsPayload };
+  }
+
+  const asyncSource = params.async ? await parseUpload() : undefined;
+  async function createAsyncJob(
+    client: Parameters<Parameters<typeof withTransaction>[0]>[0],
+    documentId: string,
+    versionId: string,
+  ) {
+    if (!asyncSource) return undefined;
+    const status = asyncSource.finalStatus === 'processing' ? 'queued' : 'failed';
+    await client.query(
+      `UPDATE document_versions SET status = $1, error_message = $2, source_details = $3, updated_at = now()
+       WHERE id = $4`,
+      [status, asyncSource.errorMessage, JSON.stringify(asyncSource.sourceDetailsPayload), versionId],
+    );
+    const { job } = await createJob({
+      organizationId, type: 'document_ingestion',
+      idempotencyKey: `ingest:${documentId}:${versionId}:${validated.contentHash}`,
+      payload: { documentId, versionId, organizationId, stage: status },
+      initialStatus: status, errorSummary: asyncSource.errorMessage,
+    }, client);
+    return job;
+  }
+
+  let asyncJob: Awaited<ReturnType<typeof createAsyncJob>>;
   let targetDoc: {
     id: string;
     organization_id: string;
@@ -136,7 +194,7 @@ export async function uploadAndProcessDocument(
     // Acquire a row-level lock on the parent document (FOR UPDATE) inside an atomic transaction.
     // This serializes concurrent version uploads for the same document, preventing duplicate
     // version-number collisions and guaranteeing distinct, monotonic version sequences.
-    const { doc, version } = await withTransaction(async (client) => {
+    const { doc, version, job } = await withTransaction(async (client) => {
       const existingDocRes = await client.query<{
         id: string;
         organization_id: string;
@@ -222,44 +280,48 @@ export async function uploadAndProcessDocument(
         ]
       );
 
-      return { doc: lockedDoc, version: versionRes.rows[0]! };
+      const version = versionRes.rows[0]!;
+      return { doc: lockedDoc, version, job: await createAsyncJob(client, lockedDoc.id, version.id) };
     });
 
     targetDoc = doc;
     createdVersion = version;
+    asyncJob = job;
   } else {
-    // Branch B: Creating a brand new document - check organization-wide deduplication
-    const duplicateCheck = await query<{
-      document_id: string;
-      document_name: string;
-      version_id: string;
-      status: DocumentStatus;
-    }>(
-      `SELECT d.id AS document_id, d.name AS document_name, dv.id AS version_id, dv.status
-       FROM document_versions dv
-       JOIN documents d ON d.id = dv.document_id
-       WHERE d.organization_id = $1 AND dv.content_hash = $2
-       LIMIT 1`,
-      [organizationId, validated.contentHash]
-    );
-
-    if (duplicateCheck.rows.length > 0) {
-      const existing = duplicateCheck.rows[0]!;
-      throw new DocError(
-        `An identical document with this content already exists in this organization ("${existing.document_name}").`,
-        409,
-        'DUPLICATE_DOCUMENT',
-        {
-          existingDocumentId: existing.document_id,
-          existingDocumentName: existing.document_name,
-          existingVersionId: existing.version_id,
-          status: existing.status,
-        }
+    const { doc, version, job } = await withTransaction(async (client) => {
+      await client.query('SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))', [
+        `document-upload:${organizationId}`, validated.contentHash,
+      ]);
+      // Branch B: Creating a brand new document - check organization-wide deduplication
+      const duplicateCheck = await client.query<{
+        document_id: string;
+        document_name: string;
+        version_id: string;
+        status: DocumentStatus;
+      }>(
+        `SELECT d.id AS document_id, d.name AS document_name, dv.id AS version_id, dv.status
+         FROM document_versions dv
+         JOIN documents d ON d.id = dv.document_id
+         WHERE d.organization_id = $1 AND dv.content_hash = $2
+         LIMIT 1`,
+        [organizationId, validated.contentHash]
       );
-    }
 
-    // Persist brand-new document and initial version 1 atomically in "processing" state
-    const { doc, version } = await withTransaction(async (client) => {
+      if (duplicateCheck.rows.length > 0) {
+        const existing = duplicateCheck.rows[0]!;
+        throw new DocError(
+          `An identical document with this content already exists in this organization ("${existing.document_name}").`,
+          409,
+          'DUPLICATE_DOCUMENT',
+          {
+            existingDocumentId: existing.document_id,
+            existingDocumentName: existing.document_name,
+            existingVersionId: existing.version_id,
+            status: existing.status,
+          }
+        );
+      }
+
       const docRes = await client.query<DocumentRow>(
         `INSERT INTO documents (organization_id, created_by, name, source_type)
          VALUES ($1, $2, $3, $4)
@@ -297,117 +359,30 @@ export async function uploadAndProcessDocument(
         [ver.id, createdDoc.id]
       );
 
-      return { doc: createdDoc, version: ver };
+      return { doc: createdDoc, version: ver, job: await createAsyncJob(client, createdDoc.id, ver.id) };
     });
 
     targetDoc = doc;
     createdVersion = version;
+    asyncJob = job;
   }
 
-  // 4. Parse document according to its source type
-  let finalStatus: DocumentStatus = 'ready';
-  let errorMessage: string | null = null;
-  let sourceDetailsPayload: Record<string, unknown> = {
-    originalFilename: validated.filename,
-    mimeType: validated.mimeType,
-    fileSizeBytes: validated.sizeBytes,
-  };
+  let { finalStatus, errorMessage, sourceDetailsPayload } = asyncSource ?? await parseUpload();
+  const jobInfo = asyncJob ? { id: asyncJob.id, status: asyncJob.status } : undefined;
 
-  try {
-    const parseResult = await parseDocument(validated.buffer, validated.sourceType);
-
-    sourceDetailsPayload = {
-      ...sourceDetailsPayload,
-      rawText: parseResult.rawText,
-      characterCount: parseResult.characterCount,
-      wordCount: parseResult.wordCount,
-      pageCount: parseResult.pageCount ?? null,
-      pages: parseResult.pages ?? [],
-      sections: parseResult.sections ?? [],
-      metadata: parseResult.metadata ?? {},
-    };
-    finalStatus = 'processing';
-  } catch (err) {
-    finalStatus = 'failed';
-    if (err instanceof ParseError) {
-      errorMessage = err.message;
-    } else if (err instanceof Error) {
-      errorMessage = `Extraction error: ${err.message}`;
-    } else {
-      errorMessage = 'Document extraction failed due to an unexpected parsing error.';
-    }
+  if (asyncJob?.status === 'queued') {
+    await enqueueIngestionJob({
+      jobId: asyncJob.id, organizationId, documentId: targetDoc.id,
+      versionId: createdVersion.id, type: 'document_ingestion',
+    });
   }
 
-  // 5. Update version status and extracted metadata
-  await query(
-    `UPDATE document_versions
-     SET status = $1,
-         error_message = $2,
-         source_details = $3,
-         updated_at = now()
-     WHERE id = $4`,
-    [finalStatus, errorMessage, JSON.stringify(sourceDetailsPayload), createdVersion.id]
-  );
-
-  // 6. If parsing succeeded, handle queueing (async) or immediate execution (sync)
-  let jobInfo: { id: string; status: DocumentStatus | string } | undefined;
-  const idempotencyKey = `ingest:${targetDoc!.id}:${createdVersion.id}:${createdVersion.content_hash}`;
-
-  if (params.async) {
-    if (finalStatus === 'processing') {
-      // Async Mode: update version to 'queued', record job, and dispatch to Redis/BullMQ queue
-      await query(
-        `UPDATE document_versions
-         SET status = 'queued',
-             updated_at = now()
-         WHERE id = $1`,
-        [createdVersion.id]
-      );
-
-      const { job } = await createJob({
-        organizationId: targetDoc!.organization_id,
-        type: 'document_ingestion',
-        idempotencyKey,
-        payload: {
-          documentId: targetDoc!.id,
-          versionId: createdVersion.id,
-          organizationId: targetDoc!.organization_id,
-          stage: 'queued',
-        },
-      });
-
-      await enqueueIngestionJob({
-        jobId: job.id,
-        organizationId: targetDoc!.organization_id,
-        documentId: targetDoc!.id,
-        versionId: createdVersion.id,
-        type: 'document_ingestion',
-      });
-
-      jobInfo = { id: job.id, status: 'queued' };
-    } else {
-      // Extraction failed permanently prior to queueing
-      const { job } = await createJob({
-        organizationId: targetDoc!.organization_id,
-        type: 'document_ingestion',
-        idempotencyKey,
-        payload: {
-          documentId: targetDoc!.id,
-          versionId: createdVersion.id,
-          organizationId: targetDoc!.organization_id,
-          stage: 'failed',
-        },
-      });
-
-      await updateJobStatus(job.id, {
-        status: 'failed',
-        stage: 'failed',
-        errorSummary: errorMessage,
-      });
-
-      jobInfo = { id: job.id, status: 'failed' };
-    }
-  } else {
+  if (!asyncSource) {
+    await query(
+      `UPDATE document_versions SET status = $1, error_message = $2, source_details = $3, updated_at = now()
+       WHERE id = $4`,
+      [finalStatus, errorMessage, JSON.stringify(sourceDetailsPayload), createdVersion.id],
+    );
     // Synchronous Mode: backward compatible processing
     if (finalStatus === 'processing') {
       try {
@@ -502,7 +477,7 @@ export async function uploadAndProcessDocument(
       versionNumber: row.version_number,
       contentHash: row.content_hash,
       status: row.status,
-      errorMessage: row.error_message,
+      errorMessage: publicFailureSummary(row.error_message ?? null),
       chunkCount: typeof details.chunkCount === 'number' ? details.chunkCount : 0,
       characterCount:
         typeof details.characterCount === 'number'
@@ -563,17 +538,23 @@ export async function listDocuments(
   }
 
   if (status) {
-    conditions.push(`dv.status = $${paramIdx++}`);
+    conditions.push(`coalesce(dv.status, 'queued') = $${paramIdx++}`);
     values.push(status);
   }
 
   const whereClause = conditions.join(' AND ');
 
+  const displayVersion = `LEFT JOIN LATERAL (
+       SELECT version_number, content_hash, status, error_message FROM document_versions v
+       WHERE v.document_id = d.id AND (d.current_version_id IS NULL OR v.id = d.current_version_id)
+       ORDER BY version_number DESC LIMIT 1
+     ) dv ON true`;
+
   // Get total count
   const countRes = await query<{ count: string }>(
     `SELECT count(d.id)
      FROM documents d
-     LEFT JOIN document_versions dv ON dv.id = d.current_version_id
+     ${displayVersion}
      WHERE ${whereClause}`,
     values
   );
@@ -586,9 +567,9 @@ export async function listDocuments(
             d.created_at, d.updated_at,
             dv.version_number, dv.content_hash, dv.status, dv.error_message
      FROM documents d
-     LEFT JOIN document_versions dv ON dv.id = d.current_version_id
+     ${displayVersion}
      WHERE ${whereClause}
-     ORDER BY d.created_at DESC
+     ORDER BY d.created_at DESC, d.id DESC
      LIMIT $${paramIdx++} OFFSET $${paramIdx++}`,
     queryValues
   );
@@ -607,7 +588,7 @@ export async function listDocuments(
           versionNumber: row.version_number ?? 1,
           contentHash: row.content_hash ?? '',
           status: row.status ?? 'queued',
-          errorMessage: row.error_message,
+          errorMessage: publicFailureSummary(row.error_message ?? null),
           isCurrent: true,
           createdAt: row.created_at.toISOString(),
           updatedAt: row.updated_at.toISOString(),
@@ -685,7 +666,7 @@ export async function getDocumentById(
       versionNumber: v.version_number,
       contentHash: v.content_hash,
       status: v.status,
-      errorMessage: v.error_message,
+      errorMessage: publicFailureSummary(v.error_message),
       chunkCount: typeof vDetails.chunkCount === 'number' ? vDetails.chunkCount : 0,
       characterCount:
         typeof vDetails.characterCount === 'number'
@@ -705,7 +686,7 @@ export async function getDocumentById(
         versionNumber: row.version_number ?? 1,
         contentHash: row.content_hash ?? '',
         status: row.status ?? 'queued',
-        errorMessage: row.error_message,
+        errorMessage: publicFailureSummary(row.error_message ?? null),
         chunkCount: typeof sourceDetails.chunkCount === 'number' ? sourceDetails.chunkCount : 0,
         characterCount:
           typeof sourceDetails.characterCount === 'number'
@@ -726,7 +707,7 @@ export async function getDocumentById(
     name: row.name,
     sourceType: row.source_type,
     currentVersionId: row.current_version_id,
-    status: row.status ?? 'queued',
+    status: row.status ?? versions[0]?.status ?? 'queued',
     currentVersion: versionSummary,
     versions,
     sourceDetails: {
@@ -788,7 +769,7 @@ export async function listDocumentVersions(
       versionNumber: row.version_number,
       contentHash: row.content_hash,
       status: row.status,
-      errorMessage: row.error_message,
+      errorMessage: publicFailureSummary(row.error_message ?? null),
       chunkCount: typeof details.chunkCount === 'number' ? details.chunkCount : 0,
       characterCount:
         typeof details.characterCount === 'number'

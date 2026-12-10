@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import { closePool, query } from '@devdocs/db';
@@ -482,6 +483,16 @@ describe('Phase 8: Grounded Chat, Multi-Turn Context, and Citation Validation', 
       expect(crossTenantBody.error.message).toBe(nonExistentBody.error.message);
     });
 
+    it('restricts source inspection to the explicitly selected workspace', async () => {
+      const response = await app.inject({
+        method: 'GET',
+        url: `/api/chat/sources/${validChunkId}?organizationId=${orgBId}`,
+        headers: { authorization: `Bearer ${viewerAToken}` },
+      });
+      expect(response.statusCode).toBe(404);
+      expect(JSON.parse(response.body).error.code).toBe('NOT_FOUND');
+    });
+
     it('returns 404 when requesting non-existent source chunk ID', async () => {
       const res = await app.inject({
         method: 'GET',
@@ -513,6 +524,82 @@ describe('Phase 8: Grounded Chat, Multi-Turn Context, and Citation Validation', 
       expect(turn.assistantMessage.content).toContain(
         'I could not find sufficient information in the indexed sources to answer this question.'
       );
+
+      const history = await app.inject({
+        method: 'GET',
+        url: `/api/chat/sessions/${sessionIdA}?organizationId=${orgAId}`,
+        headers: { authorization: `Bearer ${viewerAToken}` },
+      });
+      expect(history.statusCode).toBe(200);
+      expect(JSON.parse(history.body).messages).toContainEqual(expect.objectContaining({
+        id: turn.assistantMessage.id,
+        insufficientEvidence: true,
+      }));
+    });
+  });
+
+  describe('Answer feedback and admin analytics', () => {
+    it('upserts one rating and returns it only to the submitting user', async () => {
+      const answer = await query<{ id: string }>(
+        `INSERT INTO messages (session_id, role, content) VALUES ($1, 'assistant', 'Feedback fixture') RETURNING id`,
+        [sessionIdA],
+      );
+      const id = answer.rows[0]!.id;
+      const rate = (token: string, organizationId: string, rating: string, note?: string) => app.inject({
+        method: 'POST', url: `/api/messages/${id}/feedback`,
+        headers: { authorization: `Bearer ${token}` },
+        payload: { organizationId, rating, note },
+      });
+
+      expect((await rate(adminBToken, orgAId, 'helpful')).statusCode).toBe(404);
+      expect((await rate(viewerAToken, orgBId, 'helpful')).statusCode).toBe(404);
+      expect((await rate(viewerAToken, orgAId, 'helpful', 'x'.repeat(501))).statusCode).toBe(400);
+      expect((await rate(viewerAToken, orgAId, 'helpful', ' Good ')).json().feedback).toEqual({ rating: 'helpful', note: 'Good' });
+      expect((await rate(viewerAToken, orgAId, 'unhelpful')).json().feedback).toEqual({ rating: 'unhelpful', note: null });
+      expect((await rate(viewerAToken, orgAId, 'unhelpful')).statusCode).toBe(200);
+      const stored = await query('SELECT id FROM feedback WHERE message_id = $1', [id]);
+      expect(stored.rows).toHaveLength(1);
+
+      async function getMessage(token: string) {
+        const result = await app.inject({ method: 'GET', url: `/api/chat/sessions/${sessionIdA}?organizationId=${orgAId}`,
+          headers: { authorization: `Bearer ${token}` } });
+        expect(result.statusCode).toBe(200);
+        return result.json().messages.find((message: { id: string }) => message.id === id);
+      }
+      expect((await getMessage(viewerAToken)).feedback).toEqual({ rating: 'unhelpful', note: null });
+      expect((await getMessage(adminAToken)).feedback).toBeUndefined();
+    });
+
+    it('aggregates tenant data and bounds the time window without exposing payloads or raw queries', async () => {
+      await query(
+        `INSERT INTO jobs (organization_id, type, status, idempotency_key, attempts, error_summary, created_at)
+         VALUES ($1, 'document_ingestion', 'failed', 'analytics-fixture-a', 2, 'external detail', now()),
+                ($1, 'document_ingestion', 'failed', 'analytics-fixture-old', 2, 'external detail', now() - interval '10 days'),
+                ($2, 'document_ingestion', 'ready', 'analytics-fixture-b', 1, NULL, now())`,
+        [orgAId, orgBId],
+      );
+      const analytics = (token: string, orgId: string, days = 7) => app.inject({
+        method: 'GET', url: `/api/organizations/${orgId}/analytics?days=${days}`,
+        headers: { authorization: `Bearer ${token}` },
+      });
+
+      expect((await analytics(viewerAToken, orgAId)).statusCode).toBe(403);
+      expect((await analytics(adminBToken, orgAId)).statusCode).toBe(404);
+      expect((await analytics(adminAToken, orgAId, 91)).statusCode).toBe(400);
+      expect((await analytics(adminAToken, orgAId, 0)).statusCode).toBe(400);
+      const result = await analytics(adminAToken, orgAId);
+      expect(result.statusCode).toBe(200);
+      expect(result.json()).toMatchObject({
+        organizationId: orgAId,
+        jobs: [{ status: 'failed', count: 1, retried: 1 }],
+        recentFailures: [{ type: 'document_ingestion', attempts: 2 }],
+        feedback: [{ rating: 'unhelpful', count: 1 }],
+      });
+      expect(result.body).not.toContain('external detail');
+      expect(result.body).not.toContain('Feedback fixture');
+      const tenantB = await analytics(adminBToken, orgBId);
+      expect(tenantB.json()).toMatchObject({ recentFailures: [], feedback: [],
+        jobs: [{ status: 'ready', count: 1, retried: 0 }] });
     });
   });
 
@@ -602,6 +689,95 @@ describe('Phase 8: Grounded Chat, Multi-Turn Context, and Citation Validation', 
   });
 
   describe('6. Provider Error Resilience', () => {
+    it('resumes a failed request and replays one committed pair without generating again', async () => {
+      const userId = (await query<{ id: string }>('SELECT id FROM users WHERE email = $1', ['chat_viewer_a@test.com'])).rows[0]!.id;
+      const request = { sessionId: sessionIdA, userId, requestId: randomUUID(), content: 'How does JWT authentication work?' };
+      const count = async () => (await query<{ count: number }>(
+        'SELECT count(*)::int AS count FROM messages WHERE session_id = $1', [sessionIdA],
+      )).rows[0]!.count;
+      const before = await count();
+      const failingProvider = new MockLLMProvider({ simulatedError: 'provider unavailable' });
+      await expect(postChatMessage(request, { llmProvider: failingProvider })).rejects.toThrow();
+      expect(await count()).toBe(before);
+      const successful = await postChatMessage(request);
+      const replay = await postChatMessage(request, { llmProvider: failingProvider });
+      expect(replay.userMessage.id).toBe(successful.userMessage.id);
+      expect(replay.assistantMessage.id).toBe(successful.assistantMessage.id);
+      expect(replay.citations.map((cite) => cite.id)).toEqual(successful.citations.map((cite) => cite.id));
+      expect(await count()).toBe(before + 2);
+
+      await expect(postChatMessage({ ...request, content: 'A different question' })).rejects.toMatchObject({
+        code: 'CHAT_REQUEST_CONFLICT', statusCode: 409,
+      });
+    });
+
+    it('fences duplicate and expired in-flight attempts without holding a transaction during generation', async () => {
+      const userId = (await query<{ id: string }>('SELECT id FROM users WHERE email = $1', ['chat_viewer_a@test.com'])).rows[0]!.id;
+      const request = { sessionId: sessionIdA, userId, requestId: randomUUID(),
+        content: 'Describe the validation process for JWT authentication tokens in detail' };
+      const delegate = new MockLLMProvider();
+      let unblock!: () => void;
+      let started!: () => void;
+      const gate = new Promise<void>((resolve) => { unblock = resolve; });
+      const measuring = new Promise<void>((resolve) => { started = resolve; });
+      const abandoned = postChatMessage(request, { llmProvider: {
+        model: delegate.model, provider: delegate.provider,
+        async generate(prompt, system) {
+          started();
+          await gate;
+          return delegate.generate(prompt, system);
+        },
+      } }).catch((error: unknown) => error);
+      try {
+        await measuring;
+        await expect(postChatMessage(request)).rejects.toMatchObject({ code: 'CHAT_REQUEST_PENDING' });
+        await query("UPDATE chat_turn_requests SET lease_until = now() - interval '1 second' WHERE request_id = $1", [request.requestId]);
+        const recovered = await postChatMessage(request);
+        unblock();
+        expect(await abandoned).toMatchObject({ code: 'CHAT_REQUEST_PENDING' });
+        const replay = await postChatMessage(request);
+        expect(replay.assistantMessage.id).toBe(recovered.assistantMessage.id);
+        const stored = await query<{ attempt: number; status: string }>(
+          'SELECT attempt, status FROM chat_turn_requests WHERE request_id = $1', [request.requestId],
+        );
+        expect(stored.rows).toEqual([{ attempt: 2, status: 'ready' }]);
+      } finally {
+        unblock();
+        await abandoned;
+      }
+    });
+
+    it('finalizes no messages or retrieval run if the session is deleted during generation', async () => {
+      const userId = (await query<{ id: string }>('SELECT id FROM users WHERE email = $1', ['chat_viewer_a@test.com'])).rows[0]!.id;
+      const session = (await query<{ id: string }>(
+        "INSERT INTO chat_sessions (organization_id, user_id, title) VALUES ($1, $2, 'Deletion race') RETURNING id",
+        [orgAId, userId],
+      )).rows[0]!;
+      const requestId = randomUUID();
+      const content = 'How does JWT authentication work after deleting this temporary session?';
+      const delegate = new MockLLMProvider();
+      let release!: () => void;
+      let arrived!: () => void;
+      const waiting = new Promise<void>((resolve) => { release = resolve; });
+      const generating = new Promise<void>((resolve) => { arrived = resolve; });
+      const result = postChatMessage({ sessionId: session.id, userId, requestId, content }, {
+        llmProvider: { model: delegate.model, provider: delegate.provider, async generate(prompt, system) {
+          arrived();
+          await waiting;
+          return delegate.generate(prompt, system);
+        } },
+      }).catch((error: unknown) => error);
+      try {
+        await generating;
+        await query('DELETE FROM chat_sessions WHERE id = $1', [session.id]);
+      } finally {
+        release();
+      }
+      expect(await result).toMatchObject({ code: 'CHAT_REQUEST_PENDING' });
+      expect((await query('SELECT 1 FROM chat_turn_requests WHERE request_id = $1', [requestId])).rows).toEqual([]);
+      expect((await query('SELECT 1 FROM retrieval_runs WHERE query = $1', [content])).rows).toEqual([]);
+    });
+
     it('returns structured 502/504 error on provider failure without creating an orphaned assistant message', async () => {
       // Count messages before
       const countBefore = await query<{ count: string }>(
@@ -629,6 +805,11 @@ describe('Phase 8: Grounded Chat, Multi-Turn Context, and Citation Validation', 
           { llmProvider: failingLLM }
         )
       ).rejects.toThrow();
+
+      const countAfter = await query<{ count: string }>(
+        'SELECT count(*) FROM messages WHERE session_id = $1', [sessionIdA],
+      );
+      expect(countAfter.rows[0]?.count).toBe(countBefore.rows[0]?.count);
 
       // Ensure assistant turn was not persisted
       const assistantRes = await query<{ count: string }>(

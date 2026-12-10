@@ -1,3 +1,4 @@
+import { elapsed, event, failureStatus, failureSummary } from '../../config/telemetry.js';
 import { query } from '@devdocs/db';
 import type { DocumentSourceType, DocumentStatus, IngestionResult } from '@devdocs/shared';
 import { getEnv } from '../../config/env.js';
@@ -11,7 +12,6 @@ import {
   type IngestionStage,
   type EmbeddingProvider,
   IngestionError,
-  EmbeddingProviderError,
   LeaseFencingError,
 } from './types.js';
 
@@ -25,16 +25,6 @@ interface DocumentVersionRow {
   version_status: DocumentStatus;
   content_hash: string;
   source_details: Record<string, unknown> | null;
-}
-
-/**
- * Sanitizes and redacts sensitive strings (API keys, Bearer tokens) from error messages.
- */
-function sanitizeErrorMessage(message: string): string {
-  return message
-    .replace(/sk-[a-zA-Z0-9_-]{20,}/g, '[REDACTED_API_KEY]')
-    .replace(/Bearer\s+[a-zA-Z0-9_\-.]+/gi, 'Bearer [REDACTED]')
-    .slice(0, 500);
 }
 
 /**
@@ -52,6 +42,11 @@ export async function ingestDocumentVersion(
   const { documentId, documentVersionId, organizationId, config } = params;
   const startTime = Date.now();
 
+  let stageStarted = performance.now();
+  const stageComplete = (stage: IngestionStage, fields: Record<string, number | string> = {}) => {
+    event('ingestion.stage', { stage, documentId, organizationId, durationMs: elapsed(stageStarted), outcome: 'success', ...fields });
+    stageStarted = performance.now();
+  };
   let currentStage: IngestionStage = 'validation';
   let targetVersionId = documentVersionId;
   let existingSourceDetails: Record<string, unknown> = {};
@@ -127,6 +122,7 @@ export async function ingestDocumentVersion(
     );
 
     // Stage 2: Normalization / cleaning preserving structure
+    stageComplete('validation');
     currentStage = 'normalization';
     const normalizedText = normalizeDocumentText(rawText);
 
@@ -139,6 +135,7 @@ export async function ingestDocumentVersion(
     }
 
     // Stage 3: Structure-aware chunking
+    stageComplete('normalization');
     currentStage = 'chunking';
     const chunks = chunkDocument({
       documentName: row.document_name,
@@ -157,6 +154,7 @@ export async function ingestDocumentVersion(
     }
 
     // Stage 4: Embedding generation
+    stageComplete('chunking', { chunkCount: chunks.length });
     currentStage = 'embedding';
     const provider: EmbeddingProvider =
       params.provider ?? createEmbeddingProvider(getEnv());
@@ -167,11 +165,10 @@ export async function ingestDocumentVersion(
     try {
       rawEmbeddings = await provider.embedChunks(textsToEmbed);
     } catch (err) {
-      const errMessage = err instanceof Error ? err.message : String(err);
       throw new IngestionError(
-        `Embedding generation failed: ${errMessage}`,
+        failureSummary(err),
         'embedding',
-        err instanceof EmbeddingProviderError ? err.statusCode : 502,
+        failureStatus(err) ?? 502,
         err
       );
     }
@@ -212,6 +209,7 @@ export async function ingestDocumentVersion(
     }));
 
     // Stage 5 & 6: Atomic persistence, version finalization, and job finalization
+    stageComplete('embedding', { embeddingCount: rawEmbeddings.length, model: provider.model });
     currentStage = 'persistence';
     const totalCharacters = chunks.reduce((acc, c) => acc + c.characterCount, 0);
     const totalEstimatedTokens = chunks.reduce((acc, c) => acc + c.tokenCount, 0);
@@ -250,6 +248,7 @@ export async function ingestDocumentVersion(
         : undefined,
     });
 
+    stageComplete('persistence');
     currentStage = 'finalization';
 
     return {
@@ -269,9 +268,9 @@ export async function ingestDocumentVersion(
       throw err;
     }
 
-    const rawMessage = err instanceof Error ? err.message : String(err);
-    const safeMessage = sanitizeErrorMessage(rawMessage);
+    const safeMessage = failureSummary(err);
     const stage = err instanceof IngestionError ? err.stage : currentStage;
+    event('ingestion.stage', { stage, documentId, organizationId, durationMs: elapsed(stageStarted), outcome: 'failure' }, 'warn');
 
     // Fail the document version if targetVersionId is resolved AND we are in synchronous mode (no worker fencingContext).
     // In background worker mode, failure handling is exclusively handled by the worker under lease ownership fencing.

@@ -1,3 +1,4 @@
+import { elapsed, event } from '../../config/telemetry.js';
 import type { EmbeddingProvider } from '../ingestion/types.js';
 import { getEnv } from '../../config/env.js';
 import { normalizeQueryText, searchSimilarChunks } from './vectorSearch.js';
@@ -101,12 +102,14 @@ export async function searchHybridChunks(
       latency: {
         embeddingMs: 0,
         retrievalMs: lexicalResult.latency.retrievalMs,
+        lexicalMs: lexicalResult.latency.retrievalMs,
         totalMs: lexicalResult.latency.totalMs,
       },
     };
   }
 
   // 3. Hybrid mode: Run vector and lexical retrieval in parallel, then fuse with RRF
+  const start = performance.now();
   const [vectorResult, lexicalResult] = await Promise.all([
     searchSimilarChunks(
       {
@@ -130,19 +133,20 @@ export async function searchHybridChunks(
     }),
   ]);
 
-  const startFusion = Date.now();
+  const startFusion = performance.now();
   const fusedChunks = fuseRankingsRRF(
     vectorResult.chunks,
     lexicalResult.chunks,
     { k: rrfK, topK }
   );
-  const fusionMs = Math.max(0, Date.now() - startFusion);
+  const fusionMs = elapsed(startFusion);
 
   const retrievalMs = Math.max(
     vectorResult.latency.retrievalMs,
     lexicalResult.latency.retrievalMs
   );
-  const totalMs = vectorResult.latency.embeddingMs + retrievalMs + fusionMs;
+  const totalMs = elapsed(start);
+  event('retrieval.fusion', { organizationId, topK, candidateCount: fusedChunks.length, fusionMs, totalMs });
 
   return {
     query: normalizedQuery,
@@ -155,6 +159,8 @@ export async function searchHybridChunks(
       embeddingMs: vectorResult.latency.embeddingMs,
       retrievalMs,
       fusionMs,
+      vectorMs: vectorResult.latency.retrievalMs,
+      lexicalMs: lexicalResult.latency.retrievalMs,
       totalMs,
     },
   };

@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
+import { vi, describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import { closePool, query } from '@devdocs/db';
 import { resetTestDatabase } from '@devdocs/db/migrator';
@@ -247,18 +247,19 @@ describe('Phase 6: Grounded RAG Generation & API Routes', () => {
   });
 
   describe('2. Provider Error Handling & Secret Redaction', () => {
-    it('redacts Groq and OpenAI API keys from error messages', () => {
-      const provider = new GroqProvider({
-        apiKey: 'gsk_test1234567890abcdefghijklmnopqrstuvwxyz',
-      });
-
-      // Test private sanitizer via error simulation
-      const rawError = 'Invalid authorization token: gsk_test1234567890abcdefghijklmnopqrstuvwxyz or Bearer secret_12345';
-      const sanitized = (provider as unknown as { sanitizeErrorMessage: (msg: string) => string }).sanitizeErrorMessage(rawError);
-
-      expect(sanitized).not.toContain('gsk_test1234567890');
-      expect(sanitized).toContain('[REDACTED_API_KEY]');
-      expect(sanitized).toContain('Bearer [REDACTED]');
+    it('drops upstream bodies containing provider credentials and private content', async () => {
+      const credential = 'gsk_test1234567890abcdefghijklmnopqrstuvwxyz';
+      const fetchStub = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(
+        `Invalid authorization: ${credential}; private source; redis://user:password@host`,
+        { status: 429 }
+      ));
+      try {
+        await expect(new GroqProvider({ apiKey: credential }).generate('test prompt')).rejects.toMatchObject({
+          message: 'Groq rate limit exceeded', statusCode: 429,
+        });
+      } finally {
+        fetchStub.mockRestore();
+      }
     });
 
     it('aborts Groq requests upon timeout and returns 504 REQUEST_TIMEOUT', async () => {
@@ -316,9 +317,10 @@ describe('Phase 6: Grounded RAG Generation & API Routes', () => {
       // Verify latency breakdown
       expect(result.latency.embeddingMs).toBeGreaterThanOrEqual(0);
       expect(result.latency.retrievalMs).toBeGreaterThanOrEqual(0);
+      expect(result.latency.fusionMs).toBeGreaterThanOrEqual(0);
       expect(result.latency.generationMs).toBeGreaterThanOrEqual(0);
       expect(result.latency.totalMs).toBeGreaterThanOrEqual(
-        result.latency.embeddingMs + result.latency.retrievalMs + (result.latency.generationMs ?? 0)
+        Math.max(result.latency.embeddingMs, result.latency.retrievalMs) + (result.latency.generationMs ?? 0) - 1
       );
 
       // Verify source attribution retains actual document chunks for citations

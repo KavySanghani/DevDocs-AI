@@ -41,9 +41,9 @@ export function getPool(connectionString?: string): pg.Pool {
       connectionTimeoutMillis: 5000,
     });
 
-    pool.on('error', (err) => {
+    pool.on('error', () => {
       // Prevent unhandled errors from terminating process
-      console.error('[DATABASE POOL ERROR]', err.message);
+      console.error(JSON.stringify({ level: 'error', time: Date.now(), operation: 'database.pool', code: 'CONNECTION_FAILURE' }));
     });
   }
   return pool;
@@ -58,10 +58,13 @@ export async function closePool(): Promise<void> {
 
 export async function query<R extends QueryResultRow = QueryResultRow>(
   text: string,
-  params: unknown[] = []
+  params: unknown[] = [],
+  timeoutMs?: number,
 ): Promise<QueryResult<R>> {
   const p = getPool();
-  return p.query<R>(text, params);
+  if (timeoutMs === undefined) return p.query<R>(text, params);
+  const options = { text, values: params, query_timeout: timeoutMs };
+  return p.query<R>(options);
 }
 
 export async function withTransaction<T>(

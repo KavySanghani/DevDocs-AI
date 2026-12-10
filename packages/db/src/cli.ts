@@ -59,7 +59,9 @@ async function main(): Promise<void> {
       }
     }
   } catch (err) {
-    console.error('[DB CLI ERROR]', err instanceof Error ? err.message : err);
+    const safe = err instanceof Error && (err.message.startsWith('Safety violation:') ||
+      err.message === 'Another process is running schema migrations.');
+    console.error('[DB CLI ERROR]', safe ? err.message : 'Database command failed. Check connectivity and migration permissions.');
     process.exit(1);
   } finally {
     await closePool();

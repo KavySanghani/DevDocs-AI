@@ -1,5 +1,8 @@
-import { query } from '@devdocs/db';
+import { elapsed, event } from '../../config/telemetry.js';
+import { query, withTransaction } from '@devdocs/db';
+import { createHash, randomUUID } from 'node:crypto';
 import type {
+  AnswerFeedback,
   ChatMessageResponse,
   ChatMessageTurnResponse,
   ChatSessionDetailResponse,
@@ -50,6 +53,8 @@ interface MessageRow {
   role: 'user' | 'assistant' | 'system';
   content: string;
   retrieval_run_id: string | null;
+  insufficient_evidence?: boolean | null;
+  feedback?: AnswerFeedback | null;
   created_at: Date;
 }
 
@@ -159,11 +164,7 @@ export async function listChatSessions(params: {
  * Retrieves a chat session by ID, including its conversation messages and citations.
  * Enforces tenant boundary and user ownership/membership.
  */
-export async function getChatSession(
-  sessionId: string,
-  userId: string,
-  organizationId?: string | undefined
-): Promise<ChatSessionDetailResponse> {
+async function authorizedChatSession(sessionId: string, userId: string, organizationId?: string) {
   const sessionRes = await query<ChatSessionRow>(
     `SELECT id, organization_id, user_id, title, created_at, updated_at
      FROM chat_sessions
@@ -193,13 +194,27 @@ export async function getChatSession(
     throw new ChatError('Chat session not found', 'NOT_FOUND', 404);
   }
 
+  return session;
+}
+
+export async function getChatSession(
+  sessionId: string,
+  userId: string,
+  organizationId?: string,
+  selectedMessageIds?: string[],
+): Promise<ChatSessionDetailResponse> {
+  const session = await authorizedChatSession(sessionId, userId, organizationId);
   // Fetch conversation messages
   const msgRes = await query<MessageRow>(
-    `SELECT id, session_id, role, content, retrieval_run_id, created_at
-     FROM messages
-     WHERE session_id = $1
-     ORDER BY created_at ASC`,
-    [sessionId]
+    `SELECT m.id, m.session_id, m.role, m.content, m.retrieval_run_id, m.created_at,
+            (r.configuration->'insufficientEvidence' = 'true'::jsonb) AS insufficient_evidence,
+            CASE WHEN f.id IS NOT NULL THEN json_build_object('rating', f.rating, 'note', f.note) END AS feedback
+     FROM messages m
+     LEFT JOIN retrieval_runs r ON r.id = m.retrieval_run_id
+     LEFT JOIN feedback f ON f.message_id = m.id AND f.user_id = $2
+     WHERE m.session_id = $1 AND ($3::uuid[] IS NULL OR m.id = ANY($3))
+     ORDER BY m.created_at ASC, m.id ASC`,
+    [sessionId, userId, selectedMessageIds ?? null]
   );
 
   // Fetch citations for all messages in this session
@@ -252,6 +267,8 @@ export async function getChatSession(
     role: m.role,
     content: m.content,
     retrievalRunId: m.retrieval_run_id,
+    ...(m.insufficient_evidence == null ? {} : { insufficientEvidence: m.insufficient_evidence }),
+    ...(m.feedback ? { feedback: m.feedback } : {}),
     citations: citationsByMessageId.get(m.id) || [],
     createdAt: m.created_at.toISOString(),
   }));
@@ -269,14 +286,28 @@ export async function getChatSession(
   };
 }
 
-/**
- * Submits a user question to a chat session, executes grounded retrieval,
- * validates citations, records the conversational turn, and returns a verified answer.
- */
+type TurnDiagnostics = {
+  retriever: RetrievalMode;
+  candidateCount: number;
+  topK: number;
+  insufficientEvidence: boolean;
+  latency: ChatMessageTurnResponse['latency'];
+};
+
+interface TurnRequestRow {
+  fingerprint: string;
+  status: 'processing' | 'failed' | 'ready';
+  attempt: number;
+  user_message_id: string | null;
+  assistant_message_id: string | null;
+  diagnostics: TurnDiagnostics | null;
+}
+
 export async function postChatMessage(
   params: {
     sessionId: string;
     userId: string;
+    requestId?: string | undefined;
     content: string;
     mode?: RetrievalMode | undefined;
     topK?: number | undefined;
@@ -285,300 +316,206 @@ export async function postChatMessage(
   },
   options: ChatServiceOptions = {}
 ): Promise<ChatMessageTurnResponse> {
+  const started = performance.now();
   const env = getEnv();
-  const sanitizedContent = params.content.trim();
-  if (!sanitizedContent) {
-    throw new ChatError('Message content must not be empty', 'VALIDATION_ERROR', 400);
-  }
+  const content = params.content.trim();
+  if (!content) throw new ChatError('Message content must not be empty', 'VALIDATION_ERROR', 400);
 
-  // 1. Verify session and access
-  const sessionRes = await query<ChatSessionRow>(
-    `SELECT id, organization_id, user_id, title, created_at, updated_at
-     FROM chat_sessions
-     WHERE id = $1`,
-    [params.sessionId]
+  const session = await authorizedChatSession(params.sessionId, params.userId);
+  const requestId = params.requestId ?? randomUUID();
+  const mode = params.mode ?? 'hybrid';
+  const topK = Math.min(env.RAG_MAX_TOP_K, Math.max(1, params.topK ?? 5));
+  const maxContextChars = params.maxContextChars ?? env.RAG_MAX_CONTEXT_CHARS;
+  const key = [session.id, params.userId, requestId];
+  const fingerprint = createHash('sha256')
+    .update(JSON.stringify([content, params.mode ?? null, params.topK ?? null, params.documentId ?? null, params.maxContextChars ?? null]))
+    .digest('hex');
+  const reservation = await query<{ attempt: number }>(
+    `INSERT INTO chat_turn_requests (session_id, user_id, request_id, fingerprint, status, lease_until)
+     VALUES ($1, $2, $3, $4, 'processing', clock_timestamp() + interval '5 minutes')
+     ON CONFLICT (session_id, user_id, request_id) DO UPDATE
+     SET status = 'processing', attempt = chat_turn_requests.attempt + 1, lease_until = EXCLUDED.lease_until
+     WHERE chat_turn_requests.fingerprint = EXCLUDED.fingerprint
+       AND (chat_turn_requests.status = 'failed'
+         OR (chat_turn_requests.status = 'processing' AND chat_turn_requests.lease_until <= clock_timestamp()))
+     RETURNING attempt`,
+    [...key, fingerprint],
   );
-
-  if (sessionRes.rows.length === 0) {
-    throw new ChatError('Chat session not found', 'NOT_FOUND', 404);
+  const attempt = reservation.rows[0]?.attempt;
+  if (attempt === undefined) {
+    const existing = (await query<TurnRequestRow>(
+      `SELECT fingerprint, status, attempt, user_message_id, assistant_message_id, diagnostics
+       FROM chat_turn_requests WHERE session_id = $1 AND user_id = $2 AND request_id = $3`,
+      key,
+    )).rows[0];
+    if (!existing || existing.fingerprint !== fingerprint) {
+      throw new ChatError('This request ID was already used for a different question or settings.', 'CHAT_REQUEST_CONFLICT', 409);
+    }
+    if (existing.status !== 'ready' || !existing.user_message_id || !existing.assistant_message_id || !existing.diagnostics) {
+      throw new ChatError('This question is already processing or ready to retry. Retry with the same request ID.', 'CHAT_REQUEST_PENDING', 409);
+    }
+    const history = await getChatSession(session.id, params.userId, session.organization_id,
+      [existing.user_message_id, existing.assistant_message_id]);
+    const userMessage = history.messages.find((message) => message.id === existing.user_message_id);
+    const assistantMessage = history.messages.find((message) => message.id === existing.assistant_message_id);
+    if (!userMessage || !assistantMessage) throw new ChatError('Chat turn unavailable', 'NOT_FOUND', 404);
+    return turnResponse(userMessage, assistantMessage, existing.diagnostics, []);
   }
 
-  const session = sessionRes.rows[0]!;
-  const member = await getOrganizationMember(session.organization_id, params.userId);
-  if (!member) {
-    throw new ChatError('Chat session not found', 'NOT_FOUND', 404);
-  }
-
-  if (session.user_id && session.user_id !== params.userId && member.role !== 'admin') {
-    throw new ChatError('Chat session not found', 'NOT_FOUND', 404);
-  }
-
-  // 2. Insert user turn into messages
-  const userMsgRes = await query<MessageRow>(
-    `INSERT INTO messages (session_id, role, content)
-     VALUES ($1, 'user', $2)
-     RETURNING id, session_id, role, content, retrieval_run_id, created_at`,
-    [params.sessionId, sanitizedContent]
-  );
-  const userMsg = userMsgRes.rows[0]!;
-
-  // 3. Update session updated_at and title if initial
-  if (session.title === 'New Conversation') {
-    const previewTitle =
-      sanitizedContent.length > 40 ? sanitizedContent.slice(0, 40) + '...' : sanitizedContent;
-    await query(
-      `UPDATE chat_sessions SET title = $1, updated_at = now() WHERE id = $2`,
-      [previewTitle, params.sessionId]
+  try {
+    const history = await query<MessageRow>(
+      `SELECT id, session_id, role, content, retrieval_run_id, created_at FROM messages
+       WHERE session_id = $1 ORDER BY created_at DESC, id DESC LIMIT 4`,
+      [session.id],
     );
-  } else {
-    await query(`UPDATE chat_sessions SET updated_at = now() WHERE id = $1`, [params.sessionId]);
-  }
-
-  // 4. Fetch bounded recent history (excluding this new user turn) for query rewriting
-  const historyRes = await query<MessageRow>(
-    `SELECT id, session_id, role, content, retrieval_run_id, created_at
-     FROM messages
-     WHERE session_id = $1 AND id != $2
-     ORDER BY created_at DESC
-     LIMIT 4`,
-    [params.sessionId, userMsg.id]
-  );
-  const recentHistory = historyRes.rows.reverse();
-
-  // 5. Query rewriting
-  const llmProvider = options.llmProvider ?? createLLMProvider(env);
-  const rewrittenQuery = await rewriteQueryForChat({
-    currentQuery: sanitizedContent,
-    history: recentHistory,
-    llmProvider,
-  });
-
-  // 6. Hybrid retrieval across tenant sources
-  const retrievalMode = params.mode ?? 'hybrid';
-  const topK = Math.min(20, Math.max(1, params.topK ?? 5));
-
-  const retrievalResult = await searchHybridChunks(
-    {
-      organizationId: session.organization_id,
-      query: rewrittenQuery,
-      mode: retrievalMode,
-      topK,
-      documentId: params.documentId,
-    },
-    options.embeddingProvider
-  );
-
-  // 7. Persist retrieval_runs record
-  const runRes = await query<{ id: string }>(
-    `INSERT INTO retrieval_runs (
-       organization_id, query, rewritten_query, retriever, configuration, latency_ms, candidate_count
-     ) VALUES ($1, $2, $3, $4, $5, $6, $7)
-     RETURNING id`,
-    [
-      session.organization_id,
-      sanitizedContent,
-      rewrittenQuery !== sanitizedContent ? rewrittenQuery : null,
-      retrievalMode,
-      JSON.stringify({
-        topK,
-        documentId: params.documentId ?? null,
-        mode: retrievalMode,
-      }),
-      retrievalResult.latency.totalMs,
-      retrievalResult.totalCandidates,
-    ]
-  );
-  const runId = runRes.rows[0]!.id;
-
-  // 8. Persist retrieval_results for ranked candidates
-  for (let i = 0; i < retrievalResult.chunks.length; i++) {
-    const chunk = retrievalResult.chunks[i]!;
-    await query(
-      `INSERT INTO retrieval_results (
-         retrieval_run_id, chunk_id, rank, score, retriever_name, metadata
-       ) VALUES ($1, $2, $3, $4, $5, $6)`,
-      [
-        runId,
-        chunk.id,
-        chunk.rank,
-        chunk.score ?? chunk.similarityScore ?? 0,
-        retrievalMode,
-        JSON.stringify({
-          vectorRank: chunk.vectorRank ?? null,
-          lexicalRank: chunk.lexicalRank ?? null,
-          rrfScore: chunk.rrfScore ?? null,
-        }),
-      ]
-    );
-  }
-
-  // 9. Early abstention if no chunks found
-  if (retrievalResult.chunks.length === 0) {
-    const abstentionAnswer =
-      'I could not find sufficient information in the indexed sources to answer this question.';
-
-    const assistantMsgRes = await query<MessageRow>(
-      `INSERT INTO messages (session_id, role, content, retrieval_run_id)
-       VALUES ($1, 'assistant', $2, $3)
-       RETURNING id, session_id, role, content, retrieval_run_id, created_at`,
-      [params.sessionId, abstentionAnswer, runId]
-    );
-    const assistantMsg = assistantMsgRes.rows[0]!;
-
-    // Link retrieval_run to assistant message
-    await query(`UPDATE retrieval_runs SET message_id = $1 WHERE id = $2`, [
-      assistantMsg.id,
-      runId,
-    ]);
-
-    return {
-      userMessage: {
-        id: userMsg.id,
-        sessionId: userMsg.session_id,
-        role: userMsg.role,
-        content: userMsg.content,
-        retrievalRunId: null,
-        citations: [],
-        createdAt: userMsg.created_at.toISOString(),
-      },
-      assistantMessage: {
-        id: assistantMsg.id,
-        sessionId: assistantMsg.session_id,
-        role: assistantMsg.role,
-        content: assistantMsg.content,
-        retrievalRunId: runId,
-        citations: [],
-        createdAt: assistantMsg.created_at.toISOString(),
-      },
-      citations: [],
-      retrieval: {
-        runId,
-        retriever: retrievalMode,
-        candidateCount: 0,
-        topK,
-        chunks: [],
-      },
-      insufficientEvidence: true,
-      latency: {
-        embeddingMs: retrievalResult.latency.embeddingMs,
-        retrievalMs: retrievalResult.latency.retrievalMs,
-        generationMs: 0,
-        fusionMs: retrievalResult.latency.fusionMs,
-        totalMs: retrievalResult.latency.totalMs,
-      },
-    };
-  }
-
-  // 10. Assemble bounded prompt context with citation numbers
-  const maxContextChars = params.maxContextChars ?? env.RAG_MAX_CONTEXT_CHARS ?? 12000;
-  const { systemPrompt, userPrompt, includedChunks } = buildChatPrompt(
-    rewrittenQuery,
-    retrievalResult.chunks,
-    maxContextChars
-  );
-
-  // 11. LLM Generation
-  const genStart = Date.now();
-  const generationResult = await llmProvider.generate(userPrompt, systemPrompt);
-  const generationMs = Math.max(0, Date.now() - genStart);
-
-  // 12. Citation Validation against exact included chunks
-  const validation = validateAndSanitizeCitations(generationResult.content, includedChunks);
-
-  // 13. Persist assistant turn
-  const assistantMsgRes = await query<MessageRow>(
-    `INSERT INTO messages (session_id, role, content, retrieval_run_id)
-     VALUES ($1, 'assistant', $2, $3)
-     RETURNING id, session_id, role, content, retrieval_run_id, created_at`,
-    [params.sessionId, validation.sanitizedAnswer, runId]
-  );
-  const assistantMsg = assistantMsgRes.rows[0]!;
-
-  // Link retrieval_run to assistant message
-  await query(`UPDATE retrieval_runs SET message_id = $1 WHERE id = $2`, [
-    assistantMsg.id,
-    runId,
-  ]);
-
-  // 14. Persist validated citations in citations table
-  const persistedCitations: CitationResponse[] = [];
-  for (const cite of validation.citations) {
-    const citationMeta = {
-      sourceType: cite.sourceType,
-      repoOwner: cite.repoOwner,
-      repoName: cite.repoName,
-      repoRef: cite.repoRef,
-      commitSha: cite.commitSha,
-      githubUrl: cite.githubUrl,
-      sourceUrl: cite.sourceUrl,
-      ...(cite.metadata || {}),
-    };
-
-    const citeRes = await query<{ id: string }>(
-      `INSERT INTO citations (
-         message_id, chunk_id, citation_number, document_id, document_name,
-         page_number, section_title, file_path, line_start, line_end, snippet, metadata
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-       RETURNING id`,
-      [
-        assistantMsg.id,
-        cite.chunkId,
-        cite.citationNumber,
-        cite.documentId,
-        cite.documentName,
-        cite.pageNumber,
-        cite.sectionTitle,
-        cite.filePath,
-        cite.lineStart,
-        cite.lineEnd,
-        cite.snippet,
-        JSON.stringify(citationMeta),
-      ]
-    );
-
-    persistedCitations.push({
-      ...cite,
-      id: citeRes.rows[0]?.id,
+    const llmProvider = options.llmProvider ?? createLLMProvider(env);
+    const rewriteStarted = performance.now();
+    const rewrittenQuery = await rewriteQueryForChat({
+      currentQuery: content, history: history.rows.reverse(), llmProvider,
     });
+    const rewriteMs = elapsed(rewriteStarted);
+    const retrieval = await searchHybridChunks({
+      organizationId: session.organization_id, query: rewrittenQuery, mode, topK, documentId: params.documentId,
+    }, options.embeddingProvider);
+
+    let answer = 'I could not find sufficient information in the indexed sources to answer this question.';
+    let insufficientEvidence = true;
+    let citations: CitationResponse[] = [];
+    let includedChunks: ChatMessageTurnResponse['retrieval']['chunks'] = [];
+    let generationMs: number | undefined;
+    let citationValidationMs: number | undefined;
+
+    if (retrieval.chunks.length > 0) {
+      const prompt = buildChatPrompt(rewrittenQuery, retrieval.chunks, maxContextChars);
+      if (prompt.includedChunks.length > 0) {
+        includedChunks = prompt.includedChunks;
+        const generationStarted = performance.now();
+        const result = await llmProvider.generate(prompt.userPrompt, prompt.systemPrompt);
+        generationMs = elapsed(generationStarted);
+        event('generation.chat', { organizationId: session.organization_id, model: result.model,
+          provider: result.provider, promptTokens: result.promptTokens, completionTokens: result.completionTokens, generationMs });
+        const validationStarted = performance.now();
+        const validation = validateAndSanitizeCitations(result.content, includedChunks);
+        citationValidationMs = elapsed(validationStarted);
+        answer = validation.sanitizedAnswer;
+        insufficientEvidence = validation.insufficientEvidence;
+        citations = validation.citations;
+        event('chat.citations', { citationValidationMs, valid: validation.validCitationCount, invalid: validation.invalidCitationCount });
+      }
+    }
+
+    const response = await withTransaction(async (db) => {
+      // Fence finalization by the claimed attempt and check access again after external calls.
+      const fence = await db.query(
+        `SELECT 1 FROM chat_turn_requests t JOIN chat_sessions s ON s.id = t.session_id
+         JOIN organization_members om ON om.organization_id = s.organization_id AND om.user_id = t.user_id
+         WHERE t.session_id = $1 AND t.user_id = $2 AND t.request_id = $3 AND t.attempt = $4
+           AND t.status = 'processing' AND t.lease_until > clock_timestamp()
+           AND s.organization_id = $5 AND (s.user_id IS NULL OR s.user_id = $2 OR om.role = 'admin')
+         FOR UPDATE OF t FOR SHARE OF om`,
+        [...key, attempt, session.organization_id],
+      );
+      if (!fence.rowCount) throw new ChatError('The chat attempt ended. Retry with the same request ID.', 'CHAT_REQUEST_PENDING', 409);
+      await db.query(
+        `UPDATE chat_sessions SET updated_at = clock_timestamp(),
+           title = CASE WHEN title = 'New Conversation' THEN $2 ELSE title END WHERE id = $1`,
+        [session.id, content.length > 40 ? content.slice(0, 40) + '...' : content],
+      );
+      const runId = (await db.query<{ id: string }>(
+        `INSERT INTO retrieval_runs
+         (organization_id, query, rewritten_query, retriever, configuration, latency_ms, candidate_count)
+         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
+        [session.organization_id, content, content === rewrittenQuery ? null : rewrittenQuery, mode,
+          JSON.stringify({ topK, documentId: params.documentId ?? null, mode, insufficientEvidence,
+            latency: retrieval.latency, rewriteMs, generationMs, citationValidationMs }),
+          retrieval.latency.totalMs, retrieval.totalCandidates],
+      )).rows[0]!.id;
+
+      const contextIds = new Set(includedChunks.map((chunk) => chunk.id));
+      for (const chunk of retrieval.chunks) {
+        await db.query(
+          `INSERT INTO retrieval_results (retrieval_run_id, chunk_id, rank, score, retriever_name, metadata)
+           SELECT $1, c.id, $3, $4, $5, $6 FROM chunks c WHERE c.id = $2`,
+          [runId, chunk.id, chunk.rank, chunk.score ?? chunk.similarityScore ?? 0, mode,
+            JSON.stringify({ vectorRank: chunk.vectorRank ?? null, lexicalRank: chunk.lexicalRank ?? null,
+              rrfScore: chunk.rrfScore ?? null, includedInContext: contextIds.has(chunk.id) })],
+        );
+      }
+
+      const user = (await db.query<MessageRow>(
+        `INSERT INTO messages (session_id, role, content, created_at)
+         VALUES ($1, 'user', $2, clock_timestamp()) RETURNING *`, [session.id, content],
+      )).rows[0]!;
+      const assistant = (await db.query<MessageRow>(
+        `INSERT INTO messages (session_id, role, content, retrieval_run_id, created_at)
+         VALUES ($1, 'assistant', $2, $3, clock_timestamp()) RETURNING *`, [session.id, answer, runId],
+      )).rows[0]!;
+      await db.query('UPDATE retrieval_runs SET message_id = $1 WHERE id = $2', [assistant.id, runId]);
+
+      const persisted: CitationResponse[] = [];
+      for (const cite of citations) {
+        const row = (await db.query<{ id: string; chunk_id: string | null; document_id: string | null }>(
+          `INSERT INTO citations (
+             message_id, chunk_id, citation_number, document_id, document_name,
+             page_number, section_title, file_path, line_start, line_end, snippet, metadata
+           ) VALUES ($1, (SELECT id FROM chunks WHERE id = $2), $3, (SELECT id FROM documents WHERE id = $4),
+                     $5, $6, $7, $8, $9, $10, $11, $12) RETURNING id, chunk_id, document_id`,
+          [assistant.id, cite.chunkId, cite.citationNumber, cite.documentId, cite.documentName,
+            cite.pageNumber, cite.sectionTitle, cite.filePath, cite.lineStart, cite.lineEnd, cite.snippet,
+            JSON.stringify({ ...cite.metadata, sourceType: cite.sourceType, repoOwner: cite.repoOwner,
+              repoName: cite.repoName, repoRef: cite.repoRef, commitSha: cite.commitSha, githubUrl: cite.githubUrl,
+              sourceUrl: cite.sourceUrl })],
+        )).rows[0]!;
+        persisted.push({ ...cite, id: row.id, chunkId: row.chunk_id, documentId: row.document_id, sourceDeleted: !row.chunk_id });
+      }
+
+      const diagnostics: TurnDiagnostics = {
+        retriever: mode, candidateCount: retrieval.totalCandidates, topK, insufficientEvidence,
+        latency: { ...retrieval.latency, rewriteMs, generationMs, citationValidationMs, totalMs: elapsed(started) },
+      };
+      await db.query(
+        `UPDATE chat_turn_requests SET status = 'ready', user_message_id = $5, assistant_message_id = $6, diagnostics = $7
+         WHERE session_id = $1 AND user_id = $2 AND request_id = $3 AND attempt = $4`,
+        [...key, attempt, user.id, assistant.id, JSON.stringify(diagnostics)],
+      );
+      return turnResponse(messageResponse(user, []), {
+        ...messageResponse(assistant, persisted), insufficientEvidence,
+      }, diagnostics, includedChunks);
+    });
+    event('chat.turn', { organizationId: session.organization_id, runId: response.retrieval.runId,
+      outcome: insufficientEvidence ? 'abstained' : 'success', totalMs: response.latency.totalMs });
+    return response;
+  } catch (error) {
+    try {
+      await query(
+        `UPDATE chat_turn_requests SET status = 'failed'
+         WHERE session_id = $1 AND user_id = $2 AND request_id = $3 AND attempt = $4 AND status = 'processing'`,
+        [...key, attempt],
+      );
+    } catch {
+      // A database outage leaves the claim recoverable on its lease deadline.
+    }
+    event('chat.turn', { organizationId: session.organization_id, outcome: 'failure', totalMs: elapsed(started) }, 'warn');
+    throw error;
   }
+}
 
-  const totalMs = retrievalResult.latency.totalMs + generationMs;
-
+function messageResponse(row: MessageRow, citations: CitationResponse[]): ChatMessageResponse {
   return {
-    userMessage: {
-      id: userMsg.id,
-      sessionId: userMsg.session_id,
-      role: userMsg.role,
-      content: userMsg.content,
-      retrievalRunId: null,
-      citations: [],
-      createdAt: userMsg.created_at.toISOString(),
-    },
-    assistantMessage: {
-      id: assistantMsg.id,
-      sessionId: assistantMsg.session_id,
-      role: assistantMsg.role,
-      content: assistantMsg.content,
-      retrievalRunId: runId,
-      citations: persistedCitations,
-      createdAt: assistantMsg.created_at.toISOString(),
-    },
-    citations: persistedCitations,
-    retrieval: {
-      runId,
-      retriever: retrievalMode,
-      candidateCount: retrievalResult.totalCandidates,
-      topK,
-      chunks: includedChunks,
-    },
-    insufficientEvidence: validation.insufficientEvidence,
-    latency: {
-      embeddingMs: retrievalResult.latency.embeddingMs,
-      retrievalMs: retrievalResult.latency.retrievalMs,
-      generationMs,
-      fusionMs: retrievalResult.latency.fusionMs,
-      totalMs,
-    },
+    id: row.id, sessionId: row.session_id, role: row.role, content: row.content,
+    retrievalRunId: row.retrieval_run_id, citations, createdAt: row.created_at.toISOString(),
+  };
+}
+
+function turnResponse(
+  userMessage: ChatMessageResponse, assistantMessage: ChatMessageResponse, diagnostics: TurnDiagnostics,
+  chunks: ChatMessageTurnResponse['retrieval']['chunks'],
+): ChatMessageTurnResponse {
+  return {
+    userMessage, assistantMessage, citations: assistantMessage.citations ?? [],
+    retrieval: { runId: assistantMessage.retrievalRunId ?? undefined, retriever: diagnostics.retriever,
+      candidateCount: diagnostics.candidateCount, topK: diagnostics.topK, chunks },
+    insufficientEvidence: diagnostics.insufficientEvidence, latency: diagnostics.latency,
   };
 }
 
@@ -588,7 +525,8 @@ export async function postChatMessage(
  */
 export async function getChunkSource(
   chunkId: string,
-  userId: string
+  userId: string,
+  organizationId?: string,
 ): Promise<ChunkSourceResponse> {
   const res = await query<{
     id: string;
@@ -629,7 +567,7 @@ export async function getChunkSource(
 
   // Tenant security: verify user membership in chunk's organization
   const member = await getOrganizationMember(row.organization_id, userId);
-  if (!member) {
+  if (!member || (organizationId && organizationId !== row.organization_id)) {
     throw new ChatError('Source chunk not found', 'NOT_FOUND', 404);
   }
 

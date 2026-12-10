@@ -53,7 +53,7 @@ describe('PostgreSQL Schema, Constraints, and pgvector Integration', () => {
       const res = await client.query<{ version: string; name: string }>(
         'SELECT version, name FROM schema_migrations ORDER BY version ASC'
       );
-      expect(res.rows.length).toBe(6);
+      expect(res.rows.length).toBe(8);
       expect(res.rows[0]?.version).toBe('001');
       expect(res.rows[0]?.name).toBe('enable_pgvector');
       expect(res.rows[1]?.version).toBe('002');
@@ -66,17 +66,19 @@ describe('PostgreSQL Schema, Constraints, and pgvector Integration', () => {
       expect(res.rows[4]?.name).toBe('add_job_leases');
       expect(res.rows[5]?.version).toBe('006');
       expect(res.rows[5]?.name).toBe('add_citation_metadata');
+      expect(res.rows[6]).toEqual({ version: '007', name: 'feedback_and_analytics' });
+      expect(res.rows[7]).toEqual({ version: '008', name: 'chat_turn_requests' });
     });
 
     it('re-running migrations is completely idempotent (applies 0, skips all)', async () => {
       const result = await runMigrations(TEST_DATABASE_URL);
       expect(result.applied.length).toBe(0);
-      expect(result.skipped.length).toBe(6);
+      expect(result.skipped.length).toBe(8);
     });
 
     it('reports migration status correctly', async () => {
       const status = await getMigrationStatus(TEST_DATABASE_URL);
-      expect(status.length).toBe(6);
+      expect(status.length).toBe(8);
       expect(status.every((s) => s.applied)).toBe(true);
     });
   });

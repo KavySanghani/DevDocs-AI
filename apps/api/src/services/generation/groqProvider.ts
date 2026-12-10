@@ -64,12 +64,11 @@ export class GroqProvider implements LLMProvider {
       });
 
       if (!response.ok) {
-        const errorText = await response.text().catch(() => '');
-        const sanitizedError = this.sanitizeErrorMessage(errorText);
+        void response.body?.cancel().catch(() => {});
 
         if (response.status === 429) {
           throw new LLMError(
-            `Groq rate limit exceeded: ${sanitizedError}`,
+            'Groq rate limit exceeded',
             'RATE_LIMIT_EXCEEDED',
             429,
             true
@@ -85,7 +84,7 @@ export class GroqProvider implements LLMProvider {
         }
 
         throw new LLMError(
-          `Groq API request failed with status ${response.status}: ${sanitizedError}`,
+          `Groq API request failed with status ${response.status}`,
           'PROVIDER_ERROR',
           response.status >= 500 ? 502 : 400,
           response.status >= 500
@@ -127,20 +126,12 @@ export class GroqProvider implements LLMProvider {
         );
       }
 
-      const message = err instanceof Error ? this.sanitizeErrorMessage(err.message) : 'Unknown LLM network failure';
-      throw new LLMError(`Groq request failed: ${message}`, 'NETWORK_ERROR', 502, true);
+      throw new LLMError('Groq network request failed', 'NETWORK_ERROR', 502, true);
     } finally {
       clearTimeout(timeoutId);
     }
   }
 
-  private sanitizeErrorMessage(message: string): string {
-    return message
-      .replace(/gsk_[a-zA-Z0-9_-]{20,}/g, '[REDACTED_API_KEY]')
-      .replace(/sk-[a-zA-Z0-9_-]{20,}/g, '[REDACTED_API_KEY]')
-      .replace(/Bearer\s+[a-zA-Z0-9_\-.]+/gi, 'Bearer [REDACTED]')
-      .slice(0, 500);
-  }
 }
 
 /**

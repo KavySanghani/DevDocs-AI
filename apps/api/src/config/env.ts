@@ -28,6 +28,7 @@ export const ApiEnvSchema = z
       .enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'])
       .default('info'),
     CORS_ORIGIN: z.string().default('http://localhost:5173'),
+    TRUST_PROXY_HOPS: z.coerce.number().int().min(0).max(1).default(0),
 
     // Database & Vector Storage (Phase 2)
     DATABASE_URL: z.string().optional(),
@@ -139,6 +140,13 @@ export const ApiEnvSchema = z
   })
   .superRefine((data, ctx) => {
     if (data.NODE_ENV === 'production') {
+      const origin = URL.canParse(data.CORS_ORIGIN) ? new URL(data.CORS_ORIGIN) : undefined;
+      if (!origin || !['http:', 'https:'].includes(origin.protocol) || origin.origin !== data.CORS_ORIGIN) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Use a concrete HTTP(S) frontend origin in production.', path: ['CORS_ORIGIN'] });
+      }
+      if (!data.DATABASE_URL?.trim()) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'A database connection is required in production.', path: ['DATABASE_URL'] });
+      }
       if (
         !data.JWT_SECRET ||
         data.JWT_SECRET === 'devdocs_dev_secret_key_32_characters_minimum!' ||

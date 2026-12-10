@@ -1,3 +1,4 @@
+import { elapsed, event, failureSummary, operationContext } from '../../config/telemetry.js';
 import crypto from 'node:crypto';
 import { Worker, type Job, UnrecoverableError } from 'bullmq';
 import { query } from '@devdocs/db';
@@ -8,11 +9,10 @@ import {
   renewJobLease,
   releaseJobFailure,
   getJobRecord,
-  updateJobStatus,
   LeaseFencingError,
 } from '../jobs/jobService.js';
 import { ingestDocumentVersion } from '../ingestion/index.js';
-import type { EmbeddingProvider } from '../ingestion/types.js';
+import { IngestionError, type EmbeddingProvider } from '../ingestion/types.js';
 import { getEnv } from '../../config/env.js';
 import { processRepoImportJob, GitHubRateLimitError, type GitHubClient } from '../github/index.js';
 
@@ -126,7 +126,7 @@ export async function processIngestionJobDirectly(
       ? { overrideProvider: optionsOrProvider as EmbeddingProvider }
       : ((optionsOrProvider as ProcessIngestionOptions) ?? {});
 
-  const { jobId, documentId, versionId, organizationId, config } = data;
+  const { jobId, documentId, versionId, organizationId } = data;
   const overrideProvider = options.overrideProvider;
 
   // 1. Load authoritative database state from PostgreSQL (never trust raw payload alone)
@@ -135,21 +135,11 @@ export async function processIngestionJobDirectly(
     throw new UnrecoverableError(`Job ${jobId} does not exist in PostgreSQL jobs table.`);
   }
 
-  // Tenant Boundary Check: verify document belongs to the job's organization
-  const docRes = await query<{ id: string; organization_id: string; current_version_id: string | null }>(
-    'SELECT id, organization_id, current_version_id FROM documents WHERE id = $1',
-    [documentId]
-  );
-  const doc = docRes.rows[0];
-  if (!doc || doc.organization_id !== organizationId || doc.organization_id !== dbJob.organization_id) {
-    const errorMsg = 'Cross-tenant violation: document does not belong to authorized organization';
-    await updateJobStatus(jobId, {
-      status: 'failed',
-      errorSummary: errorMsg,
-      stage: 'validation',
-    });
-    throw new UnrecoverableError(errorMsg);
+  if (dbJob.organization_id !== organizationId || dbJob.type !== data.type ||
+      dbJob.payload.documentId !== documentId || dbJob.payload.versionId !== versionId) {
+    throw new UnrecoverableError('Cross-tenant violation or queue payload does not match the durable job');
   }
+  const config = dbJob.payload.config as IngestionJobData['config'];
 
   // Idempotency: if job is already marked 'ready' in PostgreSQL, skip duplicate processing
   if (dbJob.status === 'ready') {
@@ -209,10 +199,21 @@ export async function processIngestionJobDirectly(
     heartbeatTimer.unref?.();
   }
 
+  let targetVerified = false;
   try {
     if (isLeaseLost) {
       throw new LeaseFencingError(`Worker lease was lost for job ${jobId}; aborting before chunk commit.`);
     }
+
+    const target = await query(
+      `SELECT 1 FROM documents d JOIN document_versions v ON v.document_id = d.id
+       WHERE d.id = $1 AND d.organization_id = $2 AND v.id = $3`,
+      [documentId, organizationId, versionId],
+    );
+    if (!target.rowCount) {
+      throw new IngestionError('The durable job target is unavailable', 'validation', 400);
+    }
+    targetVerified = true;
 
     // 4. Run the ingestion pipeline (chunking + embeddings + vector storage)
     // SEC-10-02: Pass fencingContext ({ jobId, workerId, fencingToken }) so that chunk deletion,
@@ -220,7 +221,7 @@ export async function processIngestionJobDirectly(
     // current_version_id activation are all executed in ONE single transaction under SELECT ... FOR UPDATE.
     let chunkCount = 0;
     if (data.type === 'repo_import') {
-      const repoRes = await processRepoImportJob(data, {
+      const repoRes = await processRepoImportJob({ ...data, config }, {
         client: options.gitHubClient,
         overrideProvider,
         fencingContext: {
@@ -259,7 +260,9 @@ export async function processIngestionJobDirectly(
       throw new UnrecoverableError(err.message);
     }
 
-    const errorMsg = err instanceof Error ? err.message : String(err);
+    const errorMsg = failureSummary(err);
+    const failedStage = err instanceof IngestionError ? err.stage : data.type === 'repo_import' ? 'repository_import' : 'processing';
+    event('ingestion.attempt', { outcome: 'failure', stage: failedStage, attempt: currentAttempts }, 'warn');
     const transient = isTransientError(err);
 
     if (transient && currentAttempts < claim.job!.max_attempts) {
@@ -284,7 +287,8 @@ export async function processIngestionJobDirectly(
         );
       }
       // Re-throw so BullMQ schedules exponential backoff retry
-      throw err;
+      if (err instanceof GitHubRateLimitError) throw new GitHubRateLimitError(errorMsg, err.resetEpochSeconds);
+      throw new Error(errorMsg);
     } else {
       // Permanent error or attempts exhausted: record terminal failure in both jobs and document_versions
       // SEC-10-01: releaseJobFailure verifies workerId and fencingToken atomically,
@@ -297,7 +301,7 @@ export async function processIngestionJobDirectly(
         newStatus: 'failed',
         errorSummary: errorMsg,
         stage: 'failed',
-        documentVersionId: versionId,
+        ...(targetVerified ? { documentVersionId: versionId } : {}),
       });
 
       if (!released) {
@@ -335,10 +339,27 @@ export function startIngestionWorker(options?: {
   ingestionWorker = new Worker<IngestionJobData>(
     INGESTION_QUEUE_NAME,
     async (job: Job<IngestionJobData>) => {
-      return processIngestionJobDirectly(
-        job.data,
-        options?.overrideProvider ? { overrideProvider: options.overrideProvider } : undefined
-      );
+      const record = await getJobRecord(job.data.jobId);
+      const requestId = record?.payload?.requestId;
+      return operationContext.run({
+        jobId: job.data.jobId,
+        ...(typeof requestId === 'string' ? { requestId } : {}),
+      }, async () => {
+        const start = performance.now();
+        try {
+          const result = await processIngestionJobDirectly(
+            job.data,
+            options?.overrideProvider ? { overrideProvider: options.overrideProvider } : undefined
+          );
+          event('ingestion.job', { outcome: 'success', type: job.data.type,
+            chunkCount: result.chunkCount, durationMs: elapsed(start) });
+          return result;
+        } catch (error) {
+          event('ingestion.job', { outcome: 'failure', type: job.data.type,
+            durationMs: elapsed(start), attempt: job.attemptsMade + 1 }, 'warn');
+          throw error;
+        }
+      });
     },
     {
       connection: redis,
@@ -349,18 +370,7 @@ export function startIngestionWorker(options?: {
     }
   );
 
-  ingestionWorker.on('completed', (job) => {
-    // Stage progress observable without logging sensitive text
-    console.log(`[Worker] Job ${job.id} completed successfully (doc: ${job.data.documentId})`);
-  });
-
-  ingestionWorker.on('failed', (job, err) => {
-    console.error(`[Worker] Job ${job?.id} failed: ${err.message}`);
-  });
-
-  ingestionWorker.on('error', (err) => {
-    console.error(`[Worker Error]: ${err.message}`);
-  });
+  ingestionWorker.on('error', () => event('worker.connection', { code: 'WORKER_ERROR' }, 'error'));
 
   return ingestionWorker;
 }

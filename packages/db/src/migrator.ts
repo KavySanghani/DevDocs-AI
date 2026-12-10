@@ -101,7 +101,16 @@ export async function runMigrations(
   const pool = getPool(connectionString);
   const client = await pool.connect();
 
+  // Session-level lock spans the per-migration transactions.
+  const lock = [794386912, 1];
+  let ownsLock = false;
+  let discard = false;
   try {
+    const result = await client.query<{ acquired: boolean }>(
+      'SELECT pg_try_advisory_lock($1::int, $2::int) AS acquired', lock
+    );
+    ownsLock = result.rows[0]?.acquired === true;
+    if (!ownsLock) throw new Error('Another process is running schema migrations.');
     await ensureMigrationsTable(client);
     const appliedMap = await getAppliedMigrationRecords(client);
 
@@ -124,12 +133,19 @@ export async function runMigrations(
         console.log(`[MIGRATION] Successfully applied ${m.filename}`);
       } catch (err) {
         await client.query('ROLLBACK');
-        console.error(`[MIGRATION ERROR] Failed on ${m.filename}:`, err);
+        console.error(`[MIGRATION ERROR] Failed on ${m.filename}.`);
         throw err;
       }
     }
   } finally {
-    client.release();
+    if (ownsLock) {
+      try {
+        await client.query('SELECT pg_advisory_unlock($1::int, $2::int)', lock);
+      } catch {
+        discard = true;
+      }
+    }
+    client.release(discard);
   }
 
   return { applied, skipped };

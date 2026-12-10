@@ -1,3 +1,4 @@
+import { elapsed, event } from '../../config/telemetry.js';
 import { getEnv } from '../../config/env.js';
 import type { EmbeddingProvider } from '../ingestion/types.js';
 import { searchHybridChunks } from '../retrieval/hybridSearch.js';
@@ -49,10 +50,8 @@ export async function queryRAG(
       model: 'none',
       provider: 'none',
       latency: {
-        embeddingMs: retrievalResult.latency.embeddingMs,
-        retrievalMs: retrievalResult.latency.retrievalMs,
+        ...retrievalResult.latency,
         generationMs: 0,
-        totalMs: retrievalResult.latency.totalMs,
       },
     };
   }
@@ -67,9 +66,11 @@ export async function queryRAG(
 
   // 4. Invoke LLM provider with timeout and error protection
   const llmProvider = options.llmProvider ?? createLLMProvider(env);
-  const startGen = Date.now();
+  const startGen = performance.now();
   const generationResult = await llmProvider.generate(userPrompt, systemPrompt);
-  const generationDurationMs = Math.max(0, Date.now() - startGen);
+  const generationDurationMs = elapsed(startGen);
+  event('generation.rag', { organizationId: params.organizationId, model: generationResult.model,
+    provider: generationResult.provider, generationMs: generationDurationMs });
 
   const answer = generationResult.content;
   const insufficientEvidence =
@@ -87,8 +88,7 @@ export async function queryRAG(
     model: generationResult.model,
     provider: generationResult.provider,
     latency: {
-      embeddingMs: retrievalResult.latency.embeddingMs,
-      retrievalMs: retrievalResult.latency.retrievalMs,
+      ...retrievalResult.latency,
       generationMs: generationDurationMs,
       totalMs: totalDurationMs,
     },

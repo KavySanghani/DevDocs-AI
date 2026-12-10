@@ -1,287 +1,142 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { ChartNoAxesColumn, FileText, LogOut, MessageSquareText, Plus, Search } from 'lucide-react';
 import {
-  Activity,
-  Layers,
-  Database,
-  Shield,
-  Server,
-  RefreshCw,
-  CheckCircle2,
-  AlertCircle,
-  FileCode2,
-  MessageSquareQuote,
-  GitBranch,
-} from 'lucide-react';
-import { webConfig } from './config/env';
-import type { HealthResponse } from '@devdocs/shared';
+  CreateOrganizationRequestSchema, OrganizationResponseSchema, UserResponseSchema, type AuthResponse,
+  type OrganizationResponse,
+} from '@devdocs/shared';
+import { z } from 'zod';
+import { Auth } from './components/Auth';
+import { Brand, Dialog, ErrorNotice, Loading } from './components/ui';
+import { createApi, type Api } from './lib/api';
+import { useAction, useQuery } from './lib/requests';
+import { Documents } from './documents/Documents';
+import { ChatPage } from './knowledge/Chat';
+import { SearchPage } from './knowledge/Search';
+import { Analytics } from './analytics/Analytics';
 
-interface HealthState {
-  loading: boolean;
-  data: HealthResponse | null;
-  error: string | null;
-  latencyMs: number | null;
-  lastChecked: string | null;
+const navigation = [
+  { view: 'documents', label: 'Documents', Icon: FileText },
+  { view: 'search', label: 'Search', Icon: Search },
+  { view: 'chat', label: 'Chat', Icon: MessageSquareText },
+  { view: 'analytics', label: 'Analytics', Icon: ChartNoAxesColumn },
+] as const;
+
+function getView() {
+  return navigation.find((item) => window.location.hash === `#${item.view}`)?.view ?? 'documents';
 }
 
-export const App: React.FC = () => {
-  const [health, setHealth] = useState<HealthState>({
-    loading: true,
-    data: null,
-    error: null,
-    latencyMs: null,
-    lastChecked: null,
-  });
+const profileSchema = z.object({ user: UserResponseSchema, organizations: z.array(OrganizationResponseSchema) });
 
-  const checkHealth = useCallback(async () => {
-    setHealth((prev) => ({ ...prev, loading: true, error: null }));
-    const startTime = performance.now();
-
-    try {
-      const endpoint = `${webConfig.apiBaseUrl}/health`;
-      const res = await fetch(endpoint, {
-        headers: { Accept: 'application/json' },
-      });
-
-      const elapsed = Math.round(performance.now() - startTime);
-
-      if (!res.ok) {
-        throw new Error(`HTTP ${res.status}: ${res.statusText}`);
-      }
-
-      const json = (await res.json()) as HealthResponse;
-      setHealth({
-        loading: false,
-        data: json,
-        error: null,
-        latencyMs: elapsed,
-        lastChecked: new Date().toLocaleTimeString(),
-      });
-    } catch (err) {
-      setHealth({
-        loading: false,
-        data: null,
-        error: err instanceof Error ? err.message : 'Failed to reach API endpoint',
-        latencyMs: null,
-        lastChecked: new Date().toLocaleTimeString(),
-      });
-    }
+export const App = () => {
+  const [auth, setAuth] = useState<{ session?: AuthResponse & { endsAt: number }; notice: string }>({ notice: '' });
+  const { session, notice } = auth;
+  const endSession = useCallback((token: string, message: string) => {
+    setAuth((current) => current.session?.token === token ? { notice: message } : current);
   }, []);
+  const token = session?.token;
+  const api = useMemo(() => createApi(token, () => {
+    if (token) endSession(token, 'Your session ended. Sign in to continue.');
+  }), [token, endSession]);
 
   useEffect(() => {
-    void checkHealth();
-  }, [checkHealth]);
+    if (!session) return;
+    const expiry = window.setTimeout(() => endSession(session.token, 'Your session expired. Sign in to continue.'),
+      Math.max(0, session.endsAt - Date.now()));
+    return () => window.clearTimeout(expiry);
+  }, [endSession, session]);
 
-  const roadmapPhases = [
-    {
-      num: '01',
-      title: 'Architecture & Bootstrap',
-      desc: 'Monorepo, strict TypeScript, Fastify API, React UI, structured logging & error handling.',
-      status: 'active',
-      icon: Server,
-    },
-    {
-      num: '02',
-      title: 'Database & Migrations',
-      desc: 'PostgreSQL schema, pgvector extension, versioned SQL migration runner.',
-      status: 'queued',
-      icon: Database,
-    },
-    {
-      num: '03',
-      title: 'Auth & Multi-Tenancy',
-      desc: 'JWT authentication, bcrypt password hashing, organization-scoped RBAC.',
-      status: 'queued',
-      icon: Shield,
-    },
-    {
-      num: '04-05',
-      title: 'Ingestion & Embeddings',
-      desc: 'PDF/Markdown parsing, structure-aware chunking, OpenAI embeddings with backoff.',
-      status: 'queued',
-      icon: FileCode2,
-    },
-    {
-      num: '06-08',
-      title: 'Hybrid RAG & Grounded Chat',
-      desc: 'pgvector semantic search + PostgreSQL FTS, RRF rank fusion, citation validation.',
-      status: 'queued',
-      icon: MessageSquareQuote,
-    },
-    {
-      num: '10-11',
-      title: 'Workers & GitHub Ingestion',
-      desc: 'Async job queue, idempotency keys, repository parsing and AST code chunking.',
-      status: 'queued',
-      icon: GitBranch,
-    },
-  ];
-
-  return (
-    <div className="app-container" id="app-root">
-      {/* Header */}
-      <header className="app-header" id="main-header">
-        <div className="brand-wrapper">
-          <div className="brand-icon" id="brand-logo-icon">
-            <Layers size={24} color="#ffffff" />
-          </div>
-          <div>
-            <h1 className="brand-title">DevDocs AI</h1>
-            <p className="brand-subtitle">Engineering Knowledge &amp; Codebase Assistant</p>
-          </div>
-        </div>
-
-        <div className="phase-pill" id="phase-badge">
-          <span className="pulse-dot" />
-          <span>Instruction 01 Baseline</span>
-        </div>
-      </header>
-
-      {/* Hero Banner */}
-      <section className="hero-banner" id="hero-section">
-        <h2 className="hero-heading">Interview-Ready Hybrid RAG Platform</h2>
-        <p className="hero-text">
-          Enterprise knowledge retrieval engineered with Fastify, PostgreSQL/pgvector, React,
-          and verifiable citation tracking. Bootstrapped with strict typing, structured logging, and
-          deterministic environment validation.
-        </p>
-      </section>
-
-      {/* Main Grid: Health & Telemetry */}
-      <div className="dashboard-grid">
-        {/* Fastify Health Endpoint Card */}
-        <div className="glass-card" id="card-api-health">
-          <div className="card-header">
-            <div className="card-title">
-              <Activity size={20} color="var(--brand-primary)" />
-              <span>Fastify API Health</span>
-            </div>
-            <button
-              id="btn-recheck-health"
-              className="btn-primary"
-              onClick={() => void checkHealth()}
-              disabled={health.loading}
-            >
-              <RefreshCw size={14} className={health.loading ? 'animate-spin' : ''} />
-              <span>{health.loading ? 'Probing...' : 'Check Health'}</span>
-            </button>
-          </div>
-
-          <div className="metrics-list" id="health-metrics-container">
-            <div className="metric-row">
-              <span className="metric-label">API Status</span>
-              {health.loading ? (
-                <span className="badge-status loading">Probing</span>
-              ) : health.data ? (
-                <span className="badge-status ok">
-                  <CheckCircle2 size={12} style={{ display: 'inline', marginRight: 4 }} />
-                  {health.data.status}
-                </span>
-              ) : (
-                <span className="badge-status error">
-                  <AlertCircle size={12} style={{ display: 'inline', marginRight: 4 }} />
-                  Offline
-                </span>
-              )}
-            </div>
-
-            <div className="metric-row">
-              <span className="metric-label">Round-Trip Latency</span>
-              <span className="metric-value">
-                {health.latencyMs !== null ? `${health.latencyMs} ms` : '—'}
-              </span>
-            </div>
-
-            <div className="metric-row">
-              <span className="metric-label">Server Uptime</span>
-              <span className="metric-value">
-                {health.data ? `${health.data.uptime.toFixed(1)}s` : '—'}
-              </span>
-            </div>
-
-            <div className="metric-row">
-              <span className="metric-label">Server Version</span>
-              <span className="metric-value">{health.data?.version ?? '—'}</span>
-            </div>
-
-            <div className="metric-row">
-              <span className="metric-label">Environment</span>
-              <span className="metric-value">{health.data?.environment ?? '—'}</span>
-            </div>
-
-            <div className="metric-row">
-              <span className="metric-label">Last Ping</span>
-              <span className="metric-value">{health.lastChecked ?? 'Pending'}</span>
-            </div>
-          </div>
-        </div>
-
-        {/* Runtime Environment & Architecture Info */}
-        <div className="glass-card" id="card-runtime-env">
-          <div className="card-header">
-            <div className="card-title">
-              <Server size={20} color="var(--brand-secondary)" />
-              <span>Monorepo Architecture</span>
-            </div>
-          </div>
-
-          <div className="metrics-list">
-            <div className="metric-row">
-              <span className="metric-label">API Core</span>
-              <span className="metric-value">Fastify 5 + TypeScript</span>
-            </div>
-            <div className="metric-row">
-              <span className="metric-label">Frontend Stack</span>
-              <span className="metric-value">React 18 + Vite</span>
-            </div>
-            <div className="metric-row">
-              <span className="metric-label">Shared Domain Models</span>
-              <span className="metric-value">@devdocs/shared (Zod)</span>
-            </div>
-            <div className="metric-row">
-              <span className="metric-label">Client Mode</span>
-              <span className="metric-value">{webConfig.mode}</span>
-            </div>
-            <div className="metric-row">
-              <span className="metric-label">TypeScript Strictness</span>
-              <span className="metric-value" style={{ color: 'var(--status-ok)' }}>100% Strict</span>
-            </div>
-            <div className="metric-row">
-              <span className="metric-label">Logging Strategy</span>
-              <span className="metric-value">Pino + Header Redaction</span>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      {/* Roadmap & Architecture Modules */}
-      <section className="roadmap-section" id="roadmap-section">
-        <h2 className="section-title">Incremental Delivery Plan</h2>
-        <div className="roadmap-grid">
-          {roadmapPhases.map((phase) => {
-            const Icon = phase.icon;
-            const isActive = phase.status === 'active';
-            return (
-              <div
-                key={phase.num}
-                className={`roadmap-card ${isActive ? 'active' : ''}`}
-                id={`phase-card-${phase.num}`}
-              >
-                <div className="roadmap-card-header">
-                  <span className="phase-number">Phase {phase.num}</span>
-                  <span className={`status-tag ${isActive ? 'done' : 'queued'}`}>
-                    {isActive ? 'Current' : 'Planned'}
-                  </span>
-                </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
-                  <Icon size={16} color={isActive ? 'var(--brand-primary)' : 'var(--text-muted)'} />
-                  <h3 className="phase-title" style={{ margin: 0 }}>{phase.title}</h3>
-                </div>
-                <p className="phase-desc">{phase.desc}</p>
-              </div>
-            );
-          })}
-        </div>
-      </section>
-    </div>
-  );
+  return session ? <Workspace key={session.user.id} api={api} onLogout={() => endSession(session.token, '')} /> :
+    <Auth notice={notice} onSession={(next) => {
+      setAuth({ session: { ...next, endsAt: Date.now() + next.expiresIn * 1000 }, notice: '' });
+    }} />;
 };
+
+function Workspace({ api, onLogout }: { api: Api; onLogout: () => void }) {
+  const [requestedView, setView] = useState(getView);
+  useEffect(() => {
+    const update = () => setView(getView());
+    window.addEventListener('hashchange', update);
+    return () => window.removeEventListener('hashchange', update);
+  }, []);
+  const [selected, setSelected] = useState<string>();
+  const [created, setCreated] = useState<OrganizationResponse>();
+  const [creating, setCreating] = useState(false);
+  const action = useAction();
+  const load = useCallback(async (signal: AbortSignal) => profileSchema.parse(await api('/auth/me', { signal })), [api]);
+  const profile = useQuery(load);
+  const known = profile.data?.organizations ?? [];
+  const organizations = created && !known.some((organization) => organization.id === created.id) ? [...known, created] : known;
+  const organization = organizations.find((item) => item.id === selected) ?? organizations[0];
+  const admin = organization?.role === 'admin';
+  const view = requestedView === 'analytics' && !admin ? 'documents' : requestedView;
+
+  return <div className="workspace-shell">
+    <a className="skip-link" href="#workspace-content" onClick={(event) => {
+      event.preventDefault();
+      document.getElementById('workspace-content')?.focus();
+    }}>Skip to workspace content</a>
+    <header className="topbar"><Brand /><div className="account">
+      <span>{profile.data?.user.email}</span>
+      <button className="button small" disabled={action.pending} onClick={() => {
+        void action.run((signal) => api('/auth/logout', { method: 'POST', signal }), onLogout);
+      }}><LogOut size={16} /> {action.pending ? 'Signing out…' : 'Sign out'}</button>
+    </div></header>
+    <aside className="sidebar">
+      <div className="workspace-picker">
+        <label>Workspace<select value={organization?.id ?? ''} onChange={(event) => setSelected(event.target.value)}>
+          {!organization && <option value="">No workspace</option>}
+          {organizations.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+        </select></label>
+        {organization?.role && <span className="role-label">{organization.role}</span>}
+        <button className="text-button" onClick={() => setCreating(true)}><Plus size={16} /> New workspace</button>
+      </div>
+      {organization && <nav aria-label="Workspace navigation">
+         {navigation.filter((item) => admin || item.view !== 'analytics').map(({ view: item, label, Icon }) => <a className="nav-item" key={item} href={`#${item}`}
+          aria-current={view === item ? 'page' : undefined}><Icon size={18} aria-hidden="true" /> {label}</a>)}
+      </nav>}
+    </aside>
+    <main id="workspace-content" tabIndex={-1}>
+      <ErrorNotice message={action.error} />
+      <ErrorNotice message={profile.error} retry={profile.refresh} />
+      {!profile.data && !profile.error && <Loading>Loading workspace…</Loading>}
+       {organization && view === 'documents' && <Documents key={organization.id} organization={organization} api={api} />}
+      {organization && view === 'search' && <SearchPage key={organization.id} organizationId={organization.id} api={api} />}
+      {organization && view === 'chat' && <ChatPage key={organization.id} organizationId={organization.id} api={api} />}
+      {organization && admin && view === 'analytics' && <Analytics key={organization.id} organizationId={organization.id} api={api} />}
+      {profile.data && !organization && <section className="panel panel-content onboarding">
+        <h1>Create your first workspace</h1>
+        <p className="muted">A workspace holds your team’s documents and repositories.</p>
+        <button className="button primary" onClick={() => setCreating(true)}><Plus size={17} /> Create workspace</button>
+      </section>}
+    </main>
+    {creating && <NewWorkspace api={api} close={() => setCreating(false)} done={(item) => {
+      setCreated(item);
+      setSelected(item.id);
+      setCreating(false);
+      profile.refresh();
+    }} />}
+  </div>;
+}
+
+function NewWorkspace({ api, close, done }: { api: Api; close: () => void; done: (organization: OrganizationResponse) => void }) {
+  const action = useAction();
+  return <Dialog title="New workspace" close={close} busy={action.pending}>
+    <form className="form" onSubmit={(event) => {
+      event.preventDefault();
+      const data = new FormData(event.currentTarget);
+      void action.run(async (signal) => {
+        const result = CreateOrganizationRequestSchema.safeParse({ name: String(data.get('name')).trim() });
+        if (!result.success) throw new Error(result.error.issues[0]?.message);
+        const response = await api<{ organization: unknown }>('/organizations', { method: 'POST', body: result.data, signal });
+        return OrganizationResponseSchema.parse(response.organization);
+      }, done);
+    }}>
+      <label>Workspace name<input name="name" placeholder="Platform Engineering" minLength={2} maxLength={100} required autoFocus /></label>
+      <ErrorNotice message={action.error} />
+      <footer className="actions">
+        <button type="button" className="button" disabled={action.pending} onClick={close}>Cancel</button>
+        <button className="button primary" disabled={action.pending}>{action.pending ? 'Creating…' : 'Create workspace'}</button>
+      </footer>
+    </form>
+  </Dialog>;
+}

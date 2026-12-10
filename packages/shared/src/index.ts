@@ -411,6 +411,10 @@ export const RetrievalLatencyBreakdownSchema = z.object({
   retrievalMs: z.number().min(0),
   generationMs: z.number().min(0).optional(),
   fusionMs: z.number().min(0).optional(),
+  vectorMs: z.number().min(0).optional(),
+  lexicalMs: z.number().min(0).optional(),
+  citationValidationMs: z.number().min(0).optional(),
+  rewriteMs: z.number().min(0).optional(),
   totalMs: z.number().min(0),
 });
 export type RetrievalLatencyBreakdown = z.infer<typeof RetrievalLatencyBreakdownSchema>;
@@ -524,12 +528,29 @@ export const CitationResponseSchema = z.object({
 });
 export type CitationResponse = z.infer<typeof CitationResponseSchema>;
 
+// Answer feedback
+export const FeedbackRatingSchema = z.enum(['helpful', 'unhelpful']);
+export const FeedbackRequestSchema = z.object({
+  organizationId: z.string().uuid(),
+  rating: FeedbackRatingSchema,
+  note: z.string().trim().max(500).optional(),
+});
+export type FeedbackRequest = z.infer<typeof FeedbackRequestSchema>;
+
+export const AnswerFeedbackSchema = z.object({
+  rating: FeedbackRatingSchema,
+  note: z.string().nullable(),
+});
+export type AnswerFeedback = z.infer<typeof AnswerFeedbackSchema>;
+
 export const ChatMessageResponseSchema = z.object({
   id: z.string().uuid(),
   sessionId: z.string().uuid(),
   role: ChatMessageRoleSchema,
   content: z.string(),
   retrievalRunId: z.string().uuid().nullable().optional(),
+  insufficientEvidence: z.boolean().optional(),
+  feedback: AnswerFeedbackSchema.optional(),
   citations: z.array(CitationResponseSchema).optional(),
   createdAt: z.string(),
 });
@@ -567,6 +588,7 @@ export const CreateChatSessionRequestSchema = z.object({
 export type CreateChatSessionRequest = z.infer<typeof CreateChatSessionRequestSchema>;
 
 export const CreateChatMessageRequestSchema = z.object({
+  requestId: z.string().uuid().optional(),
   content: z
     .string()
     .min(1, 'Message content must not be empty')
@@ -723,3 +745,37 @@ export const GitHubSourceViewerResponseSchema = z.object({
   githubUrl: z.string().url().optional(),
 });
 export type GitHubSourceViewerResponse = z.infer<typeof GitHubSourceViewerResponseSchema>;
+
+// Organization analytics
+export const AnalyticsQuerySchema = z.object({ days: z.coerce.number().int().min(1).max(90).default(30) });
+
+export const AnalyticsResponseSchema = z.object({
+  organizationId: z.string().uuid(),
+  since: z.string(),
+  until: z.string(),
+  documents: z.array(z.object({
+    source: DocumentSourceTypeSchema,
+    status: DocumentStatusSchema,
+    count: z.number().int(),
+  })),
+  activeChunks: z.number().int(),
+  jobs: z.array(z.object({
+    status: JobStatusSchema,
+    count: z.number().int(),
+    retried: z.number().int(),
+  })),
+  recentFailures: z.array(z.object({
+    jobId: z.string().uuid(),
+    type: JobTypeSchema,
+    attempts: z.number().int(),
+    updatedAt: z.string(),
+  })),
+  retrieval: z.array(z.object({
+    mode: z.string(),
+    count: z.number().int(),
+    averageMs: z.number().nullable(),
+    averageCandidates: z.number().nullable(),
+  })),
+  feedback: z.array(z.object({ rating: FeedbackRatingSchema, count: z.number().int() })),
+});
+export type AnalyticsResponse = z.infer<typeof AnalyticsResponseSchema>;

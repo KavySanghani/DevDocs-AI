@@ -9,7 +9,7 @@ import {
 import { getEnv } from '../../config/env.js';
 import { DocError } from '../documentService.js';
 import { getOrganizationMember } from '../organizationService.js';
-import { createJob, updateJobStatus, type JobFencingContext } from '../jobs/jobService.js';
+import { createJob, recordJobStage, updateJobStatus, type JobFencingContext } from '../jobs/jobService.js';
 import { enqueueIngestionJob, type IngestionJobData } from '../queue/ingestionQueue.js';
 import { createEmbeddingProvider } from '../ingestion/index.js';
 import { persistChunksWithEmbeddings } from '../ingestion/chunkPersistence.js';
@@ -87,14 +87,38 @@ export async function startRepoImport(
     : `${validatedUrl.owner}/${validatedUrl.repo}`;
 
   // 4. Atomically find or create the parent logical document (source_type = 'github')
-  const { doc, version, isNewVersion } = await withTransaction(async (txClient) => {
+  const { doc, version, isNewVersion, job, isNew } = await withTransaction(async (txClient) => {
+    const repoIdentity = `${validatedUrl.owner}/${validatedUrl.repo}`.toLowerCase();
+    await txClient.query('SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))', [organizationId, repoIdentity]);
+
+    async function saveImport(
+      doc: { id: string },
+      version: { id: string; status: DocumentStatus },
+      isNewVersion: boolean,
+    ) {
+      const result = await createJob({
+        organizationId,
+        type: 'repo_import',
+        idempotencyKey: `repo_import:${doc.id}:${version.id}:${resolved.commitSha}`,
+        initialStatus: version.status === 'ready' ? 'ready' : 'queued',
+        payload: {
+          documentId: doc.id, versionId: version.id, organizationId,
+          repoUrl: validatedUrl.canonicalUrl, owner: validatedUrl.owner, repo: validatedUrl.repo,
+          ref: resolved.ref, commitSha: resolved.commitSha,
+          stage: version.status === 'ready' ? 'completed' : 'queued',
+        },
+      }, txClient);
+      return { doc, version, isNewVersion, ...result };
+    }
     // Check if document already exists for this repo in this organization
     const existingDocRes = await txClient.query<{ id: string; name: string; current_version_id: string | null }>(
-      `SELECT id, name, current_version_id
-       FROM documents
-       WHERE organization_id = $1 AND source_type = 'github' AND name = $2
-       FOR UPDATE`,
-      [organizationId, documentName]
+      `SELECT d.id, d.name, d.current_version_id
+       FROM documents d
+       WHERE d.organization_id = $1 AND d.source_type = 'github'
+         AND EXISTS (SELECT 1 FROM document_versions v WHERE v.document_id = d.id
+           AND lower((v.source_details->>'owner') || '/' || (v.source_details->>'repo')) = $2)
+       ORDER BY d.created_at, d.id LIMIT 1 FOR UPDATE`,
+      [organizationId, repoIdentity]
     );
 
     let docId: string;
@@ -130,12 +154,12 @@ export async function startRepoImport(
 
     const existingVer = existingVerRes.rows[0];
     if (existingVer && existingVer.status === 'ready') {
-      return { doc: docRecord, version: existingVer, isNewVersion: false };
+      return saveImport(docRecord, existingVer, false);
     }
 
     // If version exists but is queued or processing, return existing
     if (existingVer && (existingVer.status === 'queued' || existingVer.status === 'processing')) {
-      return { doc: docRecord, version: existingVer, isNewVersion: false };
+      return saveImport(docRecord, existingVer, false);
     }
 
     // Create a new version for this commit
@@ -168,30 +192,10 @@ export async function startRepoImport(
       [docId, nextVer, resolved.commitSha, JSON.stringify(sourceDetails)]
     );
 
-    return { doc: docRecord, version: newVerRes.rows[0]!, isNewVersion: true };
+    return saveImport(docRecord, newVerRes.rows[0]!, true);
   });
 
-  // 6. Create durable background job with scoped idempotency key
-  const idempotencyKey = `repo_import:${doc.id}:${version.id}:${resolved.commitSha}`;
-
-  const { job, isNew } = await createJob({
-    organizationId,
-    type: 'repo_import',
-    idempotencyKey,
-    payload: {
-      documentId: doc.id,
-      versionId: version.id,
-      organizationId,
-      repoUrl: validatedUrl.canonicalUrl,
-      owner: validatedUrl.owner,
-      repo: validatedUrl.repo,
-      ref: resolved.ref,
-      commitSha: resolved.commitSha,
-      stage: isNewVersion ? 'queued' : 'completed',
-    },
-  });
-
-  if (isNewVersion && isNew) {
+  if (isNew && job.status === 'queued') {
     // 7. Enqueue to BullMQ worker queue
     await enqueueIngestionJob({
       jobId: job.id,
@@ -204,7 +208,7 @@ export async function startRepoImport(
 
   return {
     jobId: job.id,
-    status: (job.status as any) || 'queued',
+    status: job.status,
     documentId: doc.id,
     versionId: version.id,
     isExisting: !isNewVersion,
@@ -261,7 +265,7 @@ export async function processRepoImportJob(
   }
 
   // 2. Discover tree items
-  await updateJobStatus(jobId, { stage: 'discovering' });
+  await recordJobStage(jobId, 'discovering', options?.fencingContext);
   const treeItems = await client.getGitTree(owner, repo, commitSha);
 
   // 3. Filter files according to ignore and safety policy
@@ -296,7 +300,7 @@ export async function processRepoImportJob(
   }
 
   // 4. Download eligible files and check content safety
-  await updateJobStatus(jobId, { stage: 'downloading' });
+  await recordJobStage(jobId, 'downloading', options?.fencingContext);
   const downloadedFiles: Array<{ path: string; content: string; size: number }> = [];
 
   for (const item of eligibleItems) {
@@ -330,7 +334,7 @@ export async function processRepoImportJob(
   }
 
   // 5. Chunk source code files
-  await updateJobStatus(jobId, { stage: 'chunking' });
+  await recordJobStage(jobId, 'chunking', options?.fencingContext);
   const allChunks: ChunkWithEmbedding[] = [];
 
   for (const file of downloadedFiles) {
@@ -354,7 +358,7 @@ export async function processRepoImportJob(
   }
 
   // 6. Generate embeddings for code chunks in batches
-  await updateJobStatus(jobId, { stage: 'embedding' });
+  await recordJobStage(jobId, 'embedding', options?.fencingContext);
   const BATCH_SIZE = 100;
   for (let b = 0; b < allChunks.length; b += BATCH_SIZE) {
     const slice = allChunks.slice(b, b + BATCH_SIZE);
@@ -366,7 +370,7 @@ export async function processRepoImportJob(
   }
 
   // 7. Atomically persist chunks and finalize under distributed fencing lock
-  await updateJobStatus(jobId, { stage: 'persisting' });
+  await recordJobStage(jobId, 'persisting', options?.fencingContext);
 
   const finalSourceDetails = {
     ...sourceDetails,
@@ -445,7 +449,11 @@ export async function listRepositories(
             d.created_at, d.updated_at,
             dv.version_number, dv.content_hash AS commit_sha, dv.status, dv.source_details
      FROM documents d
-     LEFT JOIN document_versions dv ON dv.id = d.current_version_id
+     LEFT JOIN LATERAL (
+       SELECT version_number, content_hash, status, source_details FROM document_versions v
+       WHERE v.document_id = d.id AND (d.current_version_id IS NULL OR v.id = d.current_version_id)
+       ORDER BY version_number DESC LIMIT 1
+     ) dv ON true
      WHERE d.organization_id = $1 AND d.source_type = 'github'
      ORDER BY d.updated_at DESC`,
     [organizationId]
@@ -506,19 +514,18 @@ export async function getRepositoryById(
     throw new DocError('Repository not found or access denied.', 404, 'REPO_NOT_FOUND');
   }
 
-  let verRow: { version_number: number; content_hash: string; status: DocumentStatus; source_details: Record<string, unknown> } | undefined;
-  if (doc.current_version_id) {
-    const verRes = await query<{
-      version_number: number;
-      content_hash: string;
-      status: DocumentStatus;
-      source_details: Record<string, unknown>;
-    }>(
-      'SELECT version_number, content_hash, status, source_details FROM document_versions WHERE id = $1',
-      [doc.current_version_id]
-    );
-    verRow = verRes.rows[0];
-  }
+  const version = await query<{
+    version_number: number;
+    content_hash: string;
+    status: DocumentStatus;
+    source_details: Record<string, unknown>;
+  }>(
+    `SELECT version_number, content_hash, status, source_details FROM document_versions
+     WHERE document_id = $1 AND ($2::uuid IS NULL OR id = $2)
+     ORDER BY version_number DESC LIMIT 1`,
+    [doc.id, doc.current_version_id],
+  );
+  const verRow = version.rows[0];
 
   const details = verRow?.source_details || {};
 

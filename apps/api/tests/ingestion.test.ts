@@ -368,9 +368,10 @@ describe('Phase 5: Document Ingestion, pgvector Embeddings & Chunk Persistence A
 
       await query('UPDATE documents SET current_version_id = $1 WHERE id = $2', [versionId, docId]);
 
-      const failingProvider = new MockEmbeddingProvider({
-        simulatedError: 'OpenAI API 503 Service Unavailable',
-      });
+      const failingProvider = new MockEmbeddingProvider();
+      failingProvider.embedChunks = async () => {
+        throw Object.assign(new Error('Private upstream error text'), { statusCode: 503 });
+      };
 
       await expect(
         ingestDocumentVersion({
@@ -379,7 +380,7 @@ describe('Phase 5: Document Ingestion, pgvector Embeddings & Chunk Persistence A
           organizationId: orgAId,
           provider: failingProvider,
         })
-      ).rejects.toThrow(/OpenAI API 503 Service Unavailable/);
+      ).rejects.toThrow(/Upstream service unavailable \(503\)/);
 
       // Verify version in DB is marked 'failed' with error details
       const dbVersionRes = await query<{
@@ -393,7 +394,8 @@ describe('Phase 5: Document Ingestion, pgvector Embeddings & Chunk Persistence A
 
       const version = dbVersionRes.rows[0]!;
       expect(version.status).toBe('failed');
-      expect(version.error_message).toContain('OpenAI API 503');
+      expect(version.error_message).toContain('Upstream service unavailable (503)');
+      expect(version.error_message).not.toContain('Private upstream error text');
       expect(version.source_details.errorStage).toBe('embedding');
 
       // Verify chunks table has NO chunks persisted

@@ -1,4 +1,5 @@
 import { Redis, type RedisOptions } from 'ioredis';
+import { event } from '../../config/telemetry.js';
 import { getEnv } from '../../config/env.js';
 
 let sharedRedisClient: Redis | null = null;
@@ -32,12 +33,8 @@ export function getRedisConnection(overrideOptions?: Partial<RedisOptions>): Red
   sharedRedisClient = new Redis(redisUrl, defaultOptions as any);
 
   // Prevent uncaught errors from crashing the process when Redis is disconnected
-  sharedRedisClient.on('error', (err: unknown) => {
-    // Only log if not in silent test mode
-    if (env.NODE_ENV !== 'test' && !isShuttingDown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      console.warn(`[Redis Connection Warning]: ${msg}`);
-    }
+  sharedRedisClient.on('error', () => {
+    if (!isShuttingDown) event('redis.connection', { code: 'CONNECTION_FAILURE' }, 'warn');
   });
 
   return sharedRedisClient;
@@ -47,19 +44,21 @@ export function getRedisConnection(overrideOptions?: Partial<RedisOptions>): Red
  * Checks if Redis is currently reachable with a fast PING timeout.
  */
 export async function isRedisAvailable(client?: Redis, timeoutMs = 800): Promise<boolean> {
-  const redis = client ?? getRedisConnection();
+  const options = {
+    lazyConnect: true, connectTimeout: timeoutMs, commandTimeout: timeoutMs,
+    retryStrategy: () => null, enableOfflineQueue: true,
+  };
+  const probe = client ? client.duplicate(options) : new Redis(getEnv().REDIS_URL, options);
+  probe.on('error', () => {});
+  let timer: NodeJS.Timeout | undefined;
   try {
-    if (redis.status === 'wait') {
-      await redis.connect();
-    }
-    const pingPromise = redis.ping();
-    const timeoutPromise = new Promise<string>((_, reject) =>
-      setTimeout(() => reject(new Error('Redis ping timed out')), timeoutMs)
-    );
-    const result = await Promise.race([pingPromise, timeoutPromise]);
-    return result === 'PONG';
-  } catch {
-    return false;
+    return await Promise.race([
+      probe.ping().then((result) => result === 'PONG', () => false),
+      new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), timeoutMs); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+    probe.disconnect();
   }
 }
 

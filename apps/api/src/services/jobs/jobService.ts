@@ -1,3 +1,5 @@
+import { getEnv } from '../../config/env.js';
+import { event, operationContext, publicFailureSummary } from '../../config/telemetry.js';
 import { query, withTransaction } from '@devdocs/db';
 import type { JobResponse, JobStatus, JobType } from '@devdocs/shared';
 import { getOrganizationMember } from '../organizationService.js';
@@ -79,11 +81,15 @@ export async function createJob(params: {
   idempotencyKey: string;
   payload: Record<string, unknown>;
   maxAttempts?: number;
-}): Promise<{ job: JobResponse; isNew: boolean }> {
-  const { organizationId, type, idempotencyKey, payload, maxAttempts = 3 } = params;
+  initialStatus?: 'queued' | 'failed' | 'ready';
+  errorSummary?: string | null;
+}, client?: Parameters<Parameters<typeof withTransaction>[0]>[0]): Promise<{ job: JobResponse; isNew: boolean }> {
+  const { organizationId, type, idempotencyKey, payload, maxAttempts = getEnv().INGESTION_MAX_ATTEMPTS, initialStatus = 'queued', errorSummary = null } = params;
+
+  const execute = client ? client.query.bind(client) : query;
 
   // 1. Fast-path check if job already exists with this idempotency key in this organization
-  const existingRes = await query<DbJobRow>(
+  const existingRes = await execute<DbJobRow>(
     `SELECT id, organization_id, type, idempotency_key, status, attempts, max_attempts, error_summary, payload, locked_by, locked_until, fencing_token, created_at, updated_at
      FROM jobs
      WHERE organization_id = $1 AND idempotency_key = $2`,
@@ -96,22 +102,23 @@ export async function createJob(params: {
   }
 
   // 2. Atomic insert with ON CONFLICT DO NOTHING to eliminate race conditions
-  const insertRes = await query<DbJobRow>(
-    `INSERT INTO jobs (organization_id, type, idempotency_key, status, attempts, max_attempts, payload)
-     VALUES ($1, $2, $3, 'queued', 0, $4, $5)
+  const insertRes = await execute<DbJobRow>(
+    `INSERT INTO jobs (organization_id, type, idempotency_key, status, attempts, max_attempts, payload, error_summary)
+     VALUES ($1, $2, $3, $6, 0, $4, $5, $7)
      ON CONFLICT (organization_id, idempotency_key)
      DO NOTHING
      RETURNING id, organization_id, type, idempotency_key, status, attempts, max_attempts, error_summary, payload, locked_by, locked_until, fencing_token, created_at, updated_at`,
-    [organizationId, type, idempotencyKey, maxAttempts, JSON.stringify(payload)]
+    [organizationId, type, idempotencyKey, maxAttempts, JSON.stringify({ ...payload, requestId: operationContext.getStore()?.requestId }), initialStatus, errorSummary]
   );
 
   if (insertRes.rows.length > 0) {
     const row = insertRes.rows[0]!;
+    event('ingestion.queued', { jobId: row.id, organizationId, type });
     return { job: formatJobResponse(row), isNew: true };
   }
 
   // 3. Conflict occurred during concurrent insertion: fetch the winning record
-  const conflictRes = await query<DbJobRow>(
+  const conflictRes = await execute<DbJobRow>(
     `SELECT id, organization_id, type, idempotency_key, status, attempts, max_attempts, error_summary, payload, locked_by, locked_until, fencing_token, created_at, updated_at
      FROM jobs
      WHERE organization_id = $1 AND idempotency_key = $2`,
@@ -144,7 +151,8 @@ export async function getJobById(jobId: string, callerUserId: string): Promise<J
     throw new JobError('Job not found or access denied', 404, 'JOB_NOT_FOUND');
   }
 
-  return formatJobResponse(jobRow);
+  const { payload, fencingToken, lockedBy, lockedUntil, ...status } = formatJobResponse(jobRow);
+  return { ...status, errorSummary: publicFailureSummary(status.errorSummary ?? null) };
 }
 
 /**
@@ -198,6 +206,7 @@ export async function claimJobLease(params: {
          fencing_token = fencing_token + 1,
          updated_at = now()
      WHERE id = $3
+       AND attempts < max_attempts
        AND (
          status IN ('queued', 'retrying')
          OR (status = 'processing' AND (locked_until IS NULL OR locked_until < now()))
@@ -400,6 +409,39 @@ export async function updateJobStatus(
   );
 
   return formatJobResponse(res.rows[0]!);
+}
+
+export async function recordJobStage(jobId: string, stage: string, fence?: JobFencingContext) {
+  const result = await query(
+    `UPDATE jobs SET payload = payload || jsonb_build_object('stage', $2::text)
+     WHERE id = $1 AND (
+       ($3::text IS NULL AND status IN ('queued', 'retrying'))
+       OR (status = 'processing' AND locked_by = $3 AND fencing_token = $4 AND locked_until > now())
+     )`,
+    [jobId, stage, fence?.workerId ?? null, fence?.fencingToken ?? null],
+  );
+  if (!result.rowCount) throw new LeaseFencingError('Job ownership changed before the next ingestion stage.');
+}
+
+export async function failExhaustedJob(job: DbJobRow, versionId: string, message: string) {
+  return withTransaction(async (client) => {
+    const failed = await client.query(
+      `UPDATE jobs
+       SET status = 'failed', locked_by = NULL, locked_until = NULL, updated_at = now(),
+           error_summary = $4, payload = payload || '{"stage":"failed"}'::jsonb
+       WHERE id = $1 AND fencing_token = $2 AND status = $3
+         AND attempts >= max_attempts AND (locked_until IS NULL OR locked_until <= now())`,
+      [job.id, job.fencing_token, job.status, message],
+    );
+    if (!failed.rowCount) return false;
+    await client.query(
+      `UPDATE document_versions v SET status = 'failed', error_message = $1, updated_at = now()
+       FROM documents d WHERE v.document_id = d.id AND v.id = $2
+         AND d.id::text = $3 AND d.organization_id = $4 AND v.status != 'ready'`,
+      [message, versionId, job.payload.documentId, job.organization_id],
+    );
+    return true;
+  });
 }
 
 /**

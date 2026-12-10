@@ -21,7 +21,8 @@
     "db:migrate": "npm run migrate -w @devdocs/db",
     "db:status": "npm run status -w @devdocs/db",
     "db:reset": "npm run reset -w @devdocs/db",
-    "clean": "npm run clean --workspaces --if-present"
+    "clean": "npm run clean --workspaces --if-present",
+    "eval": "npm run eval -w @devdocs/api --"
   },
   "devDependencies": {
     "concurrently": "^9.1.2",

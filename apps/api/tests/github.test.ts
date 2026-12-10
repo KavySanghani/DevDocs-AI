@@ -655,7 +655,7 @@ describe('Phase 11: GitHub Repository and Code Ingestion Suite', () => {
             );
           }
 
-          if (urlStr.includes('/repos/org-demo/sample-repo')) {
+          if (/\/repos\/org-demo\/(?:sample-repo|concurrent-repo|other-repo)$/.test(urlStr)) {
             return new Response(
               JSON.stringify({
                 name: 'sample-repo',
@@ -676,6 +676,30 @@ describe('Phase 11: GitHub Repository and Code Ingestion Suite', () => {
     let createdDocId: string;
     let initialVersionId: string;
     let initialJobId: string;
+
+    it('deduplicates concurrent first imports by repository and keeps same-name repositories separate', async () => {
+      const first = { organizationId: orgAId, userId: memberAUserId,
+        repoUrl: 'https://github.com/org-demo/concurrent-repo', client: createMockGitHubClient(mockCommitSha) };
+      const [a, b] = await Promise.all([
+        startRepoImport({ ...first, name: 'Shared display name' }),
+        startRepoImport({ ...first, name: 'Another display name' }),
+      ]);
+      expect(b).toMatchObject({ documentId: a.documentId, versionId: a.versionId, jobId: a.jobId });
+      expect([a.isExisting, b.isExisting].sort()).toEqual([false, true]);
+      const different = await startRepoImport({
+        ...first, repoUrl: 'https://github.com/org-demo/other-repo', name: 'Shared display name',
+      });
+      expect(different.documentId).not.toBe(a.documentId);
+      await query("UPDATE document_versions SET status = 'failed' WHERE id = $1", [different.versionId]);
+      const library = await app.inject({
+        method: 'GET', url: `/api/documents?organizationId=${orgAId}&status=failed`,
+        headers: { authorization: `Bearer ${memberAToken}` },
+      });
+      expect(library.statusCode).toBe(200);
+      expect(library.json().documents).toContainEqual(expect.objectContaining({
+        id: different.documentId, status: 'failed', currentVersionId: null,
+      }));
+    });
 
     it('starts repository import and enqueues job with Member permissions', async () => {
       const mockClient = createMockGitHubClient(mockCommitSha);

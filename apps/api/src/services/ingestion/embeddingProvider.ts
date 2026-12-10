@@ -166,31 +166,13 @@ export class OpenAIEmbeddingProvider implements EmbeddingProvider {
           'TIMEOUT'
         );
       }
-      const rawMessage = err instanceof Error ? err.message : String(err);
-      throw new EmbeddingProviderError(
-        `OpenAI embeddings network error: ${this.sanitizeErrorMessage(rawMessage)}`,
-        'NETWORK_ERROR'
-      );
+      throw new EmbeddingProviderError('OpenAI embeddings network error', 'NETWORK_ERROR');
     }
 
     if (!response.ok) {
-      let errorBody = '';
-      try {
-        const json = (await response.json()) as { error?: { message?: string } };
-        errorBody = json?.error?.message ?? '';
-      } catch {
-        try {
-          errorBody = await response.text();
-        } catch {
-          errorBody = 'Unable to read response body';
-        }
-      }
-
-      const safeMessage = this.sanitizeErrorMessage(errorBody);
+      void response.body?.cancel().catch(() => {});
       throw new EmbeddingProviderError(
-        `OpenAI embeddings API error (${response.status}): ${safeMessage || response.statusText}`,
-        'PROVIDER_ERROR',
-        response.status
+        `OpenAI embeddings API error (${response.status})`, 'PROVIDER_ERROR', response.status
       );
     }
 
@@ -260,15 +242,7 @@ export class OpenAIEmbeddingProvider implements EmbeddingProvider {
     return vectors;
   }
 
-  /**
-   * Redacts sensitive strings (API keys, Bearer tokens) from error messages.
-   */
-  private sanitizeErrorMessage(message: string): string {
-    return message
-      .replace(/sk-[a-zA-Z0-9_-]{20,}/g, '[REDACTED_API_KEY]')
-      .replace(/Bearer\s+[a-zA-Z0-9_\-.]+/gi, 'Bearer [REDACTED]')
-      .slice(0, 500);
-  }
+
 }
 
 /**

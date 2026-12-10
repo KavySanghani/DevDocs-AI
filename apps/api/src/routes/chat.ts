@@ -227,6 +227,7 @@ export async function chatRoutes(app: FastifyInstance): Promise<void> {
       const turnResponse = await postChatMessage({
         sessionId: request.params.id,
         userId: request.user!.userId,
+        requestId: body.requestId,
         content: body.content,
         mode: body.mode,
         topK: body.topK,
@@ -271,9 +272,9 @@ export async function chatRoutes(app: FastifyInstance): Promise<void> {
   });
 
   // GET /sources/:chunkId - Inspect full chunk source context for citation clicks
-  app.get<{ Params: SourceParams }>('/sources/:chunkId', async (request, reply) => {
+  app.get<{ Params: SourceParams; Querystring: { organizationId?: string } }>('/sources/:chunkId', async (request, reply) => {
     try {
-      const source = await getChunkSource(request.params.chunkId, request.user!.userId);
+      const source = await getChunkSource(request.params.chunkId, request.user!.userId, request.query.organizationId);
       return reply.status(200).send(source);
     } catch (err) {
       if (err instanceof ChatError) {
