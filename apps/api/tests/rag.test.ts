@@ -1,4 +1,4 @@
-import { vi, describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
+import { vi, describe, it, expect, beforeAll, afterAll } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import { closePool, query } from '@devdocs/db';
 import { resetTestDatabase } from '@devdocs/db/migrator';
@@ -263,22 +263,46 @@ describe('Phase 6: Grounded RAG Generation & API Routes', () => {
     });
 
     it('aborts Groq requests upon timeout and returns 504 REQUEST_TIMEOUT', async () => {
-      const provider = new GroqProvider({
-        apiKey: 'gsk_test1234567890abcdefghijklmnopqrstuvwxyz',
-        timeoutMs: 1, // 1ms timeout guarantees abort
-        baseUrl: 'http://127.0.0.1:9999', // dummy endpoint
+      const timeoutMs = 100;
+      vi.useFakeTimers();
+      const fetchStub = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, options) => {
+        const signal = options?.signal;
+        if (!signal) throw new Error('Expected an abort signal');
+
+        return new Promise<Response>((_resolve, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        });
       });
-
-      await expect(
-        provider.generate('test prompt', 'test system')
-      ).rejects.toThrow(LLMError);
-
       try {
-        await provider.generate('test prompt', 'test system');
-      } catch (err) {
-        expect(err).toBeInstanceOf(LLMError);
-        expect((err as LLMError).code).toBe('REQUEST_TIMEOUT');
-        expect((err as LLMError).statusCode).toBe(504);
+        const provider = new GroqProvider({ apiKey: 'test-key', timeoutMs });
+        const request = provider.generate('test prompt', 'test system');
+        const result = request.catch((error: unknown) => error);
+        const signal = fetchStub.mock.calls[0]?.[1]?.signal;
+
+        await vi.advanceTimersByTimeAsync(timeoutMs - 1);
+        expect(signal?.aborted).toBe(false);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(signal?.aborted).toBe(true);
+
+        const error = await result;
+        expect(error).toBeInstanceOf(LLMError);
+        expect(error).toMatchObject({ code: 'REQUEST_TIMEOUT', statusCode: 504 });
+      } finally {
+        fetchStub.mockRestore();
+        vi.useRealTimers();
+      }
+    });
+
+    it('classifies a fetch transport failure as 502 NETWORK_ERROR', async () => {
+      const fetchStub = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new TypeError('fetch failed'));
+      try {
+        const provider = new GroqProvider({ apiKey: 'test-key' });
+        await expect(provider.generate('test prompt')).rejects.toMatchObject({
+          code: 'NETWORK_ERROR',
+          statusCode: 502,
+        });
+      } finally {
+        fetchStub.mockRestore();
       }
     });
 
