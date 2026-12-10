@@ -6,11 +6,11 @@ This guide covers setting up your local development environment for DevDocs AI.
 
 ## 1. Prerequisites
 
-- **Node.js**: `v20.0.0` or higher (verified on Node `v22.x`)
+- **Node.js**: `22.19.0` for parity with the tested runtime and CI
 - **npm**: `v10.0.0` or higher
 - **PostgreSQL with pgvector**:
   - Local installation with pgvector (e.g. Postgres.app on port 5433 with vector 0.8+)
-  - OR Docker with `pgvector/pgvector:pg17` on port 5432 (`docker compose up -d`)
+  - OR Docker with `pgvector/pgvector:pg17` on port 5432 (`docker compose up -d postgres redis`)
 - **Git**: Installed and configured
 
 ---
@@ -24,13 +24,14 @@ This guide covers setting up your local development environment for DevDocs AI.
 
 2. Review the variables in `.env`:
    - `PORT`: API server port (default: `4000`)
-   - `HOST`: API host interface (default: `0.0.0.0`)
+   - `HOST`: API host interface (template: `127.0.0.1`)
    - `NODE_ENV`: Runtime environment (`development`, `test`, `production`)
    - `LOG_LEVEL`: Pino logger level (`debug`, `info`, `warn`, `error`)
    - `CORS_ORIGIN`: Allowed origins for CORS (default: `http://localhost:5173`)
    - `DATABASE_URL`: PostgreSQL connection string (e.g. `postgresql://localhost:5433/devdocs_ai`)
    - `TEST_DATABASE_URL`: Test database connection string (e.g. `postgresql://localhost:5433/devdocs_ai_test`)
-   - `JWT_SECRET`: Secret key for signing JWT access tokens (minimum 32 characters in production)
+   - `JWT_SECRET`: Generate a distinct value with `openssl rand -hex 32` and add it to `.env` before startup.
+   - `REDIS_URL`: Redis TCP connection for the ingestion queue.
    - `MAX_FILE_SIZE_BYTES`: Maximum document upload size in bytes (default: `10485760` = 10MB)
    - `EMBEDDING_PROVIDER`: Embedding provider adapter (`openai` or `mock`, default: `openai`)
    - `OPENAI_API_KEY`: OpenAI API key (required when `EMBEDDING_PROVIDER=openai`)
@@ -60,7 +61,7 @@ psql -h localhost -p 5433 -d postgres -c "CREATE DATABASE devdocs_ai_test;"
 
 ### Option B: Docker Compose (All Platforms)
 ```bash
-docker compose up -d
+docker compose up -d postgres redis
 ```
 
 ### Database Migration Commands
@@ -90,14 +91,15 @@ Automated integration tests require a dedicated test database:
 
 Install all dependencies across the monorepo:
 ```bash
-npm install
+npm ci
+npm run build
 ```
 
 ---
 
 ## 5. Running the Development Environment
 
-Start both the Fastify API server and the Vite React frontend concurrently:
+Start Redis and the worker, then run the API and Vite frontend together or in separate terminals. Use `npm run dev:worker` to start the worker.
 ```bash
 npm run dev
 ```
@@ -234,3 +236,16 @@ curl -s "http://localhost:4000/api/documents/$DOC_ID?organizationId=$ORG_ID" \
 curl -s -X DELETE "http://localhost:4000/api/documents/$DOC_ID?organizationId=$ORG_ID" \
   -H "Authorization: Bearer $TOKEN" | jq
 ```
+
+
+## Workspace and document browser workflow
+
+Start PostgreSQL, Redis, the Fastify API, the ingestion worker, and Vite as described above. Open the address printed by Vite, register, then create a workspace. Select **Upload document** for PDF, Markdown, or text, or **Import repository** for a public GitHub URL. The detail page shows the accepted job and polls for its current processing state. Open an existing source from the library to see version and chunk counts. Members and admins can activate ready versions and re-index supported documents. Admins can delete sources after confirming in the dialog.
+
+The frontend uses the Vite proxy during local development when no public API URL is supplied. With a separate API origin, set `VITE_API_BASE_URL` for Vite and configure the API's `CORS_ORIGIN` to the frontend origin. Reloading the browser requires a fresh sign-in.
+
+## Runtime diagnostics
+
+Use `GET /health/live` for a process check and `GET /health/ready` for dependency readiness. The API returns 503 when PostgreSQL is unavailable. Redis downtime returns a degraded but ready API because PostgreSQL holds durable ingestion jobs and the recovery scanner dispatches them when Redis returns. The worker needs both PostgreSQL and Redis to process jobs. The public probes make no paid provider calls.
+
+The API generates a request ID or accepts a bounded tracing ID and returns it in `X-Request-Id`. Pino writes request, retrieval, chat and ingestion events to standard output. Filter by request ID or job ID. Retrieval reports wall time and separate vector, lexical and fusion measurements. Parallel stages can overlap. The Job view shows progress and safe failures. The chat diagnostics drawer shows timings returned for the current answer. Keep output retention and access controls in the hosting platform.

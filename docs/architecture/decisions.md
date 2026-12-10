@@ -530,3 +530,26 @@ This document records the architectural decisions, trade-offs, and rationale ado
   - Unified search, chat, and retrieval experience across both text documentation and code repositories.
   - High-fidelity source grounding with exact file paths, line ranges, and GitHub permalinks.
   - Zero leakage of tokens, credentials, or internal file paths in errors, logs, or API payloads.
+
+
+## Frontend session and workspace boundaries
+
+The React workspace uses the existing Fastify bearer-token API. It keeps the token in React memory and clears it on logout, expiry, or an authenticated 401. Refreshing the tab requires signing in again. The API client omits cookies, so cross-site form submissions lack the bearer credential. JavaScript executing in the app origin can act as the user, which makes text-only rendering of untrusted document output and avoiding third-party scripts important.
+
+Each workspace selection mounts a fresh tenant-specific view. Read requests are aborted when the view changes, and completed responses are ignored after abort. Uploads and imports use the existing asynchronous routes. Status follows the persistent job endpoint while the open detail page also refreshes document versions. Member and Admin actions reflect the server roles. Fastify independently authorizes every operation.
+
+## Answer feedback and analytics
+
+One authenticated user can keep one rating and an optional note on each assistant message the user is authorized to read. A database uniqueness constraint makes concurrent upserts converge on one record. Existing duplicates are reduced to the latest rating by migration 007. The chat history includes only the requesting user's rating.
+
+The analytics endpoint requires an Admin in the selected organization. The library is a current-version snapshot. Activity windows cover jobs by creation time, recorded chat retrieval runs by creation time, and current feedback by last meaningful change. A retried job has more than one recorded attempt. Retrieval averages use recorded samples and the dashboard omits standalone search request counts because those calls do not persist retrieval runs. Aggregate responses omit source text, search terms, chat content, feedback notes, and raw job errors.
+
+## Durable chat finalization
+
+Migration 008 binds a client request UUID to the authenticated user, session and normalized request fingerprint. PostgreSQL grants a finite processing claim with a monotonically increasing attempt. Provider calls run outside transaction locks. The final transaction rechecks access and attempt ownership before persisting both messages, retrieval results and citations. A successful replay reads the original messages and current citation tombstones. This keeps a retry safe after an interrupted response or failed generation and avoids storing a second source snapshot in the reservation record.
+
+## Queue degradation and production releases
+
+PostgreSQL is the authoritative outbox for ingestion. The API uses a separate, bounded Redis producer connection. The worker uses a retrying consumer connection. This lets the API accept a durable job while Redis is unreachable, and recovery dispatches it when connectivity returns. API readiness reports PostgreSQL failure as unavailable and Redis failure as degraded.
+
+A one-shot container applies migrations before API and worker startup. The migration runner holds a session advisory lock across its sequence. Application images share one backend runtime and use a separate non-root Nginx runtime for the compiled frontend and same-origin API proxy. The external hosting guide also supports a static frontend with an explicit API origin.

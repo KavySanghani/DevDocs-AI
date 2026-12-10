@@ -1,21 +1,103 @@
+x-backend: &backend
+  image: devdocs-backend:local
+  build:
+    context: .
+    target: backend
+  profiles: [app]
+  environment:
+    NODE_ENV: production
+    HOST: 0.0.0.0
+    TRUST_PROXY_HOPS: "1"
+    PORT: "4000"
+    DATABASE_URL: postgresql://devdocs:${POSTGRES_PASSWORD:-devdocs_password}@postgres:5432/${POSTGRES_DB:-devdocs_ai}
+    REDIS_URL: redis://redis:6379
+    JWT_SECRET: ${JWT_SECRET:-}
+    CORS_ORIGIN: ${COMPOSE_WEB_ORIGIN:-http://127.0.0.1:8080}
+    EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-mock}
+    LLM_PROVIDER: ${LLM_PROVIDER:-mock}
+    OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+    GROQ_API_KEY: ${GROQ_API_KEY:-}
+  init: true
+  stop_grace_period: 45s
+
 services:
   postgres:
     image: pgvector/pgvector:pg17
-    container_name: devdocs-postgres
     restart: unless-stopped
     ports:
-      - "5432:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     environment:
       POSTGRES_USER: devdocs
-      POSTGRES_PASSWORD: devdocs_password
-      POSTGRES_DB: devdocs_ai
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-devdocs_password}
+      POSTGRES_DB: ${POSTGRES_DB:-devdocs_ai}
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U devdocs -d devdocs_ai"]
+      test: ["CMD-SHELL", "pg_isready -U devdocs -d \"$${POSTGRES_DB}\""]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
+  redis:
+    image: redis:7.4.5-bookworm
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 2s
+      retries: 15
+
+  migrate:
+    <<: *backend
+    command: ["node", "packages/db/dist/cli.js", "migrate"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    <<: *backend
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4000/health/ready',{signal:AbortSignal.timeout(2500)}).then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
       interval: 5s
-      timeout: 5s
-      retries: 5
+      timeout: 3s
+      retries: 12
+
+  worker:
+    <<: *backend
+    command: ["node", "apps/api/dist/worker.js"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+
+  web:
+    profiles: [app]
+    build:
+      context: .
+      target: web
+    image: devdocs-web:local
+    ports:
+      - "127.0.0.1:${WEB_PORT:-8080}:8080"
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/"]
+      interval: 5s
+      timeout: 3s
+      retries: 6
 
 volumes:
   postgres_data:
+  redis_data:

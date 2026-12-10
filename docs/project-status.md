@@ -1,6 +1,6 @@
 # DevDocs AI — Project Status
 
-Last Updated: Phase 10 Completion Checkpoint
+Last updated after final local acceptance of Phases 16–19
 
 ---
 
@@ -18,15 +18,15 @@ Last Updated: Phase 10 Completion Checkpoint
 | **08** | **Grounded Chat & Citations** | **COMPLETED** | Grounded chat sessions, bounded multi-turn history, citation validation, chunk source viewer, 262 tests passing |
 | **09** | **Document Versions & Reindex** | **COMPLETED** | Immutable versions, deduplication policy, atomic reindex, LCS diff engine, row-lock concurrency & monotonic activation safety, 297 tests passing |
 | **10** | **Async Worker & Retries** | **COMPLETED** | BullMQ + Redis queue, HTTP 202 Accepted, GET /api/jobs/:id, bounded exponential retries, outbox recovery, 314 tests passing |
-| 11 | GitHub Codebase Ingestion | PENDING | Scheduled for Instruction 11 |
-| 12 | Frontend Workspace & Documents | PENDING | Scheduled for Instruction 12 |
-| 13 | Frontend Search, Chat & Citations | PENDING | Scheduled for Instruction 13 |
-| 14 | Feedback & Admin Analytics | PENDING | Scheduled for Instruction 14 |
-| 15 | Retrieval Evaluation Benchmark | PENDING | Scheduled for Instruction 15 |
-| 16 | Observability & Diagnostics | PENDING | Scheduled for Instruction 16 |
-| 17 | Testing & Security Hardening | PENDING | Scheduled for Instruction 17 |
-| 18 | Docker & CI/CD Deployment | PENDING | Scheduled for Instruction 18 |
-| 19 | Acceptance & Interview Readiness | PENDING | Scheduled for Instruction 19 |
+| 11 | GitHub Codebase Ingestion | IMPLEMENTED | API and worker in commit 8b4ce20. Live GitHub connectivity pending. |
+| 12 | Frontend Workspace & Documents | IMPLEMENTED | Chrome verified the document workflow with real PostgreSQL and Redis. Live GitHub connectivity pending. |
+| 13 | Frontend Search, Chat & Citations | VERIFIED LOCALLY | Search, chat and citation flows verified in Chrome with mock AI providers. |
+| 14 | Feedback & Admin Analytics | VERIFIED LOCALLY | Persisted ratings, bounded aggregates and Admin authorization verified. |
+| 15 | Retrieval Evaluation Benchmark | VERIFIED LOCALLY | Two offline runs produced identical ranked source lists across six configurations. |
+| 16 | Observability & Diagnostics | VERIFIED LOCALLY | Bounded readiness, safe structured logging, tracing and stage timings. |
+| 17 | Testing & Security Hardening | VERIFIED LOCALLY | Durable chat retries, worker payload binding, and real interruption tests. |
+| 18 | Docker & CI/CD Deployment | IMPLEMENTED | Compose and Nginx config validated. Application image builds, remote CI and deployment pending environment verification. |
+| 19 | Acceptance & Interview Readiness | AUDIT COMPLETE | 416 tests passed, one skipped. Acceptance matrix records the external release and provider gaps. |
 
 ---
 
@@ -435,16 +435,48 @@ Last Updated: Phase 10 Completion Checkpoint
 
 ---
 
-## 12. Known Gaps & Deferred Items
+## 12. Frontend workspace and document verification
 
-The following items are intentionally deferred to subsequent phases:
-1. **Frontend Workspaces UI**: Scheduled for **Phase 12**.
-2. **Frontend Search, Chat & Citations UI**: Scheduled for **Phase 13**.
-3. **Feedback & Admin Analytics**: Scheduled for **Phase 14**.
+- Chrome verified registration, authenticated navigation, workspace creation and switching, library loading and retry, upload and duplicate-file errors, queued ingestion, new versions, comparison, rollback, re-indexing, and admin deletion. Viewer controls and a 375 px viewport were checked.
+- The browser used the real API, a disposable PostgreSQL database, and isolated Redis/BullMQ. Embeddings used the mock provider. Integration tests cover the GitHub ingestion contracts using mocked external GitHub responses. A live public import could not reach `api.github.com`.
+- The baseline monorepo run passed 378 tests with one skipped. Eight new frontend tests passed. Typecheck, lint, build, dependency audit, and Git whitespace checks passed.
 
----
+## 13. Search, chat and citations
 
-## 13. Next Step
+- Chrome verified all three retrieval modes, empty search, exact source resolution, session creation and history, multi-turn answers, duplicate-submit prevention, persisted abstention, network failure recovery, workspace isolation and deleted citations.
+- The full monorepo suite passed 399 tests with one skip. Typecheck, lint, build and Git whitespace checks passed.
+- Tests used real PostgreSQL and Redis with mock AI providers. Live AI-provider calls and a code citation from a live GitHub import remain pending.
 
-Phase 11 (GitHub Repository and Code Ingestion) complete and verified with all quality gates passing. Working tree left unstaged for independent review.
-**Status**: Ready for independent review.
+## 14. Feedback and Admin analytics
+
+- Users can save and update a helpful or unhelpful rating and a note of up to 500 characters on accessible assistant messages. The browser reloads the current user's rating with conversation history.
+- Admin analytics summarize current documents and chunks, jobs and attempts, recorded chat retrieval, and answer ratings. Rolling windows support 1 to 90 days. Recent failed jobs expose bounded status details.
+- Chrome verified the dashboard empty state, feedback insert/update, mobile layout, and Viewer restrictions. PostgreSQL integration tests cover persistence, tenant filters, window bounds, and known aggregates.
+- The full monorepo suite passed 401 tests with one skip. Build and Git whitespace verification passed. Migration 007 was tested on the isolated database.
+
+## 15. Retrieval evaluation
+
+- Eight fixture documents, 44 curated questions, and six configurations. The five-question smoke subset covers keyword, vector and hybrid modes.
+- Two full runs produced identical ranked source lists with no retrieval or generation failures. Under the mock-provider baseline at K=5, vector/keyword/hybrid Recall@5 was 0.688/1.000/1.000 and MRR was 0.329/0.944/0.789.
+- The full monorepo suite passed 404 tests with one skip. These are offline fixtures with real PostgreSQL retrieval and deterministic mock models. See [the evaluation guide](evaluation.md).
+
+## 16. Runtime observability
+
+Bounded readiness checks distinguish a PostgreSQL outage from a Redis dispatch outage. Structured events correlate requests and durable jobs. Retrieval and chat report separately measured phases, and worker events record attempts and ingestion phases. Logs and errors omit upstream bodies, raw exception causes and credentials. Six focused API suites passed 131 tests.
+
+
+## 17–19. Final local verification
+
+- Migration 008 adds an expiring, fenced chat request reservation. Both messages and retrieval evidence commit in the same transaction. Chrome verified recovery by dropping a successful response and resending the same request UUID.
+- Local Redis outage checks verified that queued work survives the interruption and is recovered after restart. The worker rejects queued IDs that differ from the durable job. Historical processing errors are projected into safe messages.
+- The full test suite passed 416 tests with one existing skip and zero failures. Typecheck, lint, build, offline clean install and build, benchmark smoke/full run, dependency audit, and whitespace checks passed.
+- The Dockerfile, Compose stack and CI workflow are implemented. Compose and Nginx validation passed. Docker registry TLS timeouts prevented the Node base-image pull and therefore the app-image build. Live GitHub, live AI providers, remote CI and deployment remain pending.
+- Evidence and verification steps are in [acceptance](acceptance.md), [deployment](deployment.md), and the [interview guide](interview-guide.md).
+
+
+## Independent release audit
+
+- Initial findings included stale ownership writes, retained failed queue delivery, and duplicate first imports. Job stage and recovery writes now verify ownership, and stale delivery recovery preserves the PostgreSQL attempt cap.
+- Async uploads and GitHub imports commit their durable jobs with version state. Concurrent uploads of identical content and concurrent imports of one repository now converge on one durable job.
+- PostgreSQL verification included a fresh schema and a Phase 11 upgrade with existing chat and duplicate feedback. Local Redis, Chrome, clean build, benchmark, and dependency checks were rerun.
+- Source publication is ready for authorized Git review. Production verification still needs both image builds, the disposable full Compose smoke, a live GitHub import and citation, approved AI provider calls, and remote CI.
