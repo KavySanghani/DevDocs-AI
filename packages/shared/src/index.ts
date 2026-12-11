@@ -636,6 +636,33 @@ export const ChunkSourceResponseSchema = z.object({
 });
 export type ChunkSourceResponse = z.infer<typeof ChunkSourceResponseSchema>;
 
+export function githubSourcePermalink({ repoOwner, repoName, commitSha, filePath, lineStart, lineEnd }: {
+  repoOwner: unknown;
+  repoName: unknown;
+  commitSha: unknown;
+  filePath: unknown;
+  lineStart: unknown;
+  lineEnd: unknown;
+}): string | undefined {
+  if (
+    typeof repoOwner !== 'string' || !/^[a-z\d](?:[a-z\d]|-(?=[a-z\d])){0,38}$/i.test(repoOwner) ||
+    typeof repoName !== 'string' || !/^[a-z\d_.-]{1,100}$/i.test(repoName) || repoName === '.' || repoName === '..' ||
+    typeof commitSha !== 'string' || !/^[a-f\d]{40}$/i.test(commitSha) ||
+    typeof filePath !== 'string' || /[\\\x00-\x1f\x7f]/.test(filePath) ||
+    typeof lineStart !== 'number' || !Number.isSafeInteger(lineStart) || lineStart < 1 ||
+    typeof lineEnd !== 'number' || !Number.isSafeInteger(lineEnd) || lineEnd < lineStart
+  ) return undefined;
+
+  const segments = filePath.split('/');
+  if (segments.some((segment) => !segment || segment === '.' || segment === '..')) return undefined;
+  try {
+    const path = segments.map(encodeURIComponent).join('/');
+    return `https://github.com/${repoOwner}/${repoName}/blob/${commitSha}/${path}#L${lineStart}-L${lineEnd}`;
+  } catch {
+    return undefined;
+  }
+}
+
 // ==============================================================================
 // Background Jobs & Queue Schemas (Phase 10)
 // ==============================================================================

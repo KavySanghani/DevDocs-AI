@@ -1,4 +1,4 @@
-import type { CitationResponse, RetrievedChunk } from '@devdocs/shared';
+import { githubSourcePermalink, type CitationResponse, type RetrievedChunk } from '@devdocs/shared';
 
 export interface CitationValidationResult {
   sanitizedAnswer: string;
@@ -193,14 +193,13 @@ export function validateAndSanitizeCitations(
       chunk.commitSha ??
       (typeof chunkMeta.commitSha === 'string' ? chunkMeta.commitSha : null);
 
-    let githubUrl: string | null = null;
+    const githubUrl = isCode ? githubSourcePermalink({
+      repoOwner, repoName, commitSha, filePath: chunk.filePath,
+      lineStart: chunk.lineStart, lineEnd: chunk.lineEnd,
+    }) ?? null : null;
     let sourceUrl: string | null = null;
 
     if (isCode && repoOwner && repoName && commitSha && chunk.filePath) {
-      const lineStart = chunk.lineStart ?? 1;
-      const lineEnd = chunk.lineEnd ?? lineStart;
-      const encodedPath = chunk.filePath.split('/').map(encodeURIComponent).join('/');
-      githubUrl = `https://github.com/${repoOwner}/${repoName}/blob/${commitSha}/${encodedPath}#L${lineStart}-L${lineEnd}`;
       sourceUrl = `/api/github/repos/${chunk.documentId}/source?filePath=${encodeURIComponent(chunk.filePath)}&versionId=${chunk.documentVersionId}`;
     }
 

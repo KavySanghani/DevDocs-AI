@@ -4,6 +4,7 @@ import {
   type GitHubImportResponse,
   type GitHubRepoItem,
   type GitHubSourceViewerResponse,
+  githubSourcePermalink,
   hasMinimumRole,
 } from '@devdocs/shared';
 import { getEnv } from '../../config/env.js';
@@ -664,10 +665,9 @@ export async function getRepositorySource(params: {
   const totalLines = reconstructedLines.length;
   const language = detectLanguage(filePath);
 
-  const encodedPath = filePath.split('/').map(encodeURIComponent).join('/');
-  const githubUrl = owner && repo && commitSha
-    ? `https://github.com/${owner}/${repo}/blob/${commitSha}/${encodedPath}#L${lineStart}-L${lineEnd}`
-    : undefined;
+  const githubUrl = githubSourcePermalink({
+    repoOwner: owner, repoName: repo, commitSha, filePath, lineStart, lineEnd,
+  });
 
   return {
     documentId: doc.id,

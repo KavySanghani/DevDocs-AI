@@ -1337,6 +1337,24 @@ describe('Phase 11: GitHub Repository and Code Ingestion Suite', () => {
       expect(source.githubUrl).toBe(
         'https://github.com/special-org/special-repo/blob/5555555555555555555555555555555555555555/docs/user%20guide%20%231/t%C3%A9st%20file.ts#L1-L2'
       );
+
+      const chunks = await query<{ id: string }>(
+        'SELECT id FROM chunks WHERE document_version_id = $1 AND file_path = $2',
+        [importRes.versionId, specialPath],
+      );
+      expect(chunks.rows).toHaveLength(1);
+      const sourcePath = `/api/chat/sources/${chunks.rows[0]!.id}?organizationId=${orgAId}`;
+      const authorized = await app.inject({ url: sourcePath, headers: { authorization: `Bearer ${memberAToken}` } });
+      expect(authorized.statusCode).toBe(200);
+      expect(authorized.json()).toMatchObject({
+        documentVersionId: importRes.versionId,
+        filePath: specialPath,
+        lineStart: 1,
+        lineEnd: 2,
+        metadata: { sourceType: 'code', repoOwner: 'special-org', repoName: 'special-repo', commitSha: source.commitSha },
+      });
+      const denied = await app.inject({ url: sourcePath, headers: { authorization: `Bearer ${memberBToken}` } });
+      expect(denied.statusCode).toBe(404);
     });
 
     // F-11-06: Rate-limit reset delay calculation and fallback

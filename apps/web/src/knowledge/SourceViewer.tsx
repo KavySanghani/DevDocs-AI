@@ -1,10 +1,10 @@
 import { useCallback } from 'react';
 import { ExternalLink } from 'lucide-react';
-import { ChunkSourceResponseSchema } from '@devdocs/shared';
+import { ChunkSourceResponseSchema, githubSourcePermalink } from '@devdocs/shared';
 import { Dialog, ErrorNotice, Loading } from '../components/ui';
 import { type Api, ApiError } from '../lib/api';
 import { useQuery } from '../lib/requests';
-import { githubPermalink, type SourceReference } from './contracts';
+import type { SourceReference } from './contracts';
 
 export function sourceLocation({ filePath, lineStart, lineEnd, pageNumber, sectionTitle }: {
   filePath?: string | null | undefined;
@@ -39,9 +39,12 @@ export function SourceViewer({ api, organizationId, reference, close }: {
   }, [api, organizationId, reference]);
   const query = useQuery(load);
   const source = query.data;
-  const url = githubPermalink(reference);
   const owner = source?.metadata?.repoOwner;
   const repository = source?.metadata?.repoName;
+  const url = source?.metadata?.sourceType === 'code' ? githubSourcePermalink({
+    repoOwner: owner, repoName: repository, commitSha: source.metadata.commitSha,
+    filePath: source.filePath, lineStart: source.lineStart, lineEnd: source.lineEnd,
+  }) : undefined;
   const repositoryName = typeof owner === 'string' && typeof repository === 'string' ? `${owner}/${repository}` : undefined;
   return <Dialog title="Source excerpt" close={close}>
     <ErrorNotice message={query.error} retry={query.refresh} />
